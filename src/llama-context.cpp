@@ -14,6 +14,7 @@
 #include "llama-ext.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -1203,6 +1204,64 @@ int32_t llama_context::get_moe_lookahead_prefetch_depth() const {
     return moe_slots ? moe_slots->lookahead_prefetch_depth() : 0;
 }
 
+void llama_context::print_moe_request_summary(int32_t prompt_n, int32_t generated_n) {
+    if (!moe_slots) {
+        return;
+    }
+    static const bool enabled = [] {
+        const char * value = std::getenv("LLAMA_MOE_SUMMARY");
+        return value && *value && *value != '0';
+    }();
+    if (!enabled) {
+        return;
+    }
+    const auto c = moe_slots->counters_snapshot();
+    auto & base = moe_summary;
+    const int64_t kv_events = moe_kv_grow_events - base.kv_grow_events;
+    const int64_t kv_ns     = moe_kv_grow_ns     - base.kv_grow_ns;
+    fprintf(stderr,
+            "moeshift: request-summary prompt_n=%d generated_n=%d process_ms=%.1f readids_ms=%.1f "
+            "install_ms=%.1f writeids_ms=%.1f miss=%lld read_mib=%.1f unique=%lld "
+            "prefetch_read=%lld prefetch_published=%lld prefetch_used=%lld prefetch_wait=%lld "
+            "prefetch_wait_ms=%.1f prefetch_skipped=%lld decode_miss=%lld decode_read_mib=%.1f "
+            "prefill_miss=%lld prefill_read_mib=%.1f kv_grow_events=%lld kv_grow_ms=%.1f "
+            "scratch_peak_mib=%.1f\n",
+            prompt_n, generated_n,
+            (c.process  - base.process)  / 1e6,
+            (c.readids  - base.readids)  / 1e6,
+            (c.install  - base.install)  / 1e6,
+            (c.writeids - base.writeids) / 1e6,
+            (long long) (c.miss   - base.miss),
+            (c.bytes  - base.bytes) / (1024.0 * 1024.0),
+            (long long) (c.unique - base.unique),
+            (long long) (c.prefetch_read      - base.prefetch_read),
+            (long long) (c.prefetch_published - base.prefetch_published),
+            (long long) (c.prefetch_used      - base.prefetch_used),
+            (long long) (c.prefetch_wait      - base.prefetch_wait),
+            (c.prefetch_wait_ns - base.prefetch_wait_ns) / 1e6,
+            (long long) (c.prefetch_skipped   - base.prefetch_skipped),
+            (long long) (c.decode_miss  - base.decode_miss),
+            (c.decode_bytes  - base.decode_bytes) / (1024.0 * 1024.0),
+            (long long) (c.prefill_miss - base.prefill_miss),
+            (c.prefill_bytes - base.prefill_bytes) / (1024.0 * 1024.0),
+            (long long) kv_events,
+            kv_ns / 1e6,
+            moe_scratch_peak / (1024.0 * 1024.0));
+    base = {
+        c.process, c.readids, c.install, c.writeids, c.miss, c.bytes, c.unique,
+        c.prefetch_read, c.prefetch_published, c.prefetch_used, c.prefetch_wait,
+        c.prefetch_wait_ns, c.prefetch_skipped,
+        c.decode_miss, c.decode_bytes, c.prefill_miss, c.prefill_bytes,
+        moe_kv_grow_events, moe_kv_grow_ns,
+    };
+    moe_scratch_peak = 0;
+}
+
+void llama_context::note_kv_growth(int64_t ns) {
+    ++moe_kv_grow_events;
+    moe_kv_grow_ns += ns;
+}
+
 void llama_context::park_moe_expert_memory() {
     if (!moe_slots) {
         return;
@@ -1437,6 +1496,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         if (!quiet && !decode && std::getenv("LLAMA_LES_DECODE_BANK"))
             fprintf(stderr, "moeshift: adaptive-batch: tokens=%u cap=%u\n", ubatch.n_tokens, cparams.n_ubatch);
+    }
+    if (moe_slots) {
+        size_t reserved = 0;
+        for (auto * backend : backend_ptrs) reserved += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        moe_scratch_peak = std::max(moe_scratch_peak, (int64_t) reserved);
     }
     if (llm_arch_supports_les(model.arch) &&
         moe_slots && ubatch.n_tokens <= uint32_t(moe_slots->window_max_rows())) {
@@ -3876,6 +3940,12 @@ void llama_moe_park_expert_memory(llama_context * ctx) {
 void llama_moe_prewarm_experts(llama_context * ctx) {
     if (ctx) {
         ctx->prewarm_moe_experts();
+    }
+}
+
+void llama_moe_request_summary(llama_context * ctx, int32_t prompt_n, int32_t generated_n) {
+    if (ctx) {
+        ctx->print_moe_request_summary(prompt_n, generated_n);
     }
 }
 

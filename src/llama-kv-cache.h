@@ -219,6 +219,11 @@ public:
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, int32_t extent) const;
+    // Compact relative positions for single-stream caches: [n_tokens] query positions and
+    // [n_kv] cell positions. The graph derives distances and the Metal kernel looks up the
+    // projected table, avoiding an [n_kv, n_tokens] host matrix.
+    void set_input_relative_pos_compact(ggml_tensor * q_pos, ggml_tensor * k_pos,
+            const llama_ubatch * ubatch) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
@@ -370,6 +375,8 @@ public:
 
     uint32_t get_n_kv() const;
 
+    uint32_t get_n_stream() const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -402,6 +409,8 @@ public:
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, int32_t extent) const;
+    void set_input_relative_pos_compact(ggml_tensor * q_pos, ggml_tensor * k_pos,
+            const llama_ubatch * ubatch) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;

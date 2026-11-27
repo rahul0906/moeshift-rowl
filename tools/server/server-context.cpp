@@ -381,6 +381,8 @@ struct server_slot {
 
             state = SLOT_STATE_IDLE;
 
+            llama_moe_request_summary(ctx_tgt, prompt.n_tokens(), n_decoded);
+
             // do not keep context of the child slots - the parent's context is enough
             if (task->is_child()) {
                 prompt_clear(false);

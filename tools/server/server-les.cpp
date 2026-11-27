@@ -229,6 +229,13 @@ int main(int argc, char ** argv) {
                 routes.post_completions_oai
             );
 
+            // Tokenizer access for local exact-length fixtures. It uses the loaded
+            // model's vocabulary and performs no inference.
+            http.post(
+                "/tokenize",
+                routes.post_tokenize
+            );
+
             // Load the model through the existing
             // llama.cpp inference backend.
             if (!ctx.load_model(params)) {

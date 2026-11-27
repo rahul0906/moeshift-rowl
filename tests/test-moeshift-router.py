@@ -169,6 +169,34 @@ class RouterTest(RouterFixture):
             self.assertNotIn(key, worker["env"])
         self.assertEqual(worker["env"]["LLAMA_MOE_DECODE_WINDOW"], "2")
 
+    def test_io_threads_option_is_validated_and_forwarded(self):
+        self.stop()
+        del self.config["models"]["b"]
+        self.config["models"]["a"]["env"]["LLAMA_MOE_IO_THREADS"] = "6"
+        self.path.write_text(json.dumps(self.config))
+        self.proc = subprocess.Popen(
+            [BINARY, "--config", str(self.path)],
+            env=dict(os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+            stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if self.request("GET", "/health")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_IO_THREADS"], "6")
+        self.stop()
+        for value in (0, 65, "four"):
+            with self.subTest(value=value):
+                self.config["models"]["a"]["env"]["LLAMA_MOE_IO_THREADS"] = value
+                self.path.write_text(json.dumps(self.config))
+                result = subprocess.run([BINARY, "--config", str(self.path)],
+                                        capture_output=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"LLAMA_MOE_IO_THREADS must be an integer in 1..64", result.stderr)
+
     def test_reject_parallel_and_external_host(self):
         for args in (("--parallel", "2"), ("--host", "0.0.0.0")):
             result = subprocess.run([BINARY, "--config", str(self.path), *args],
@@ -212,6 +240,8 @@ class RouterTest(RouterFixture):
         a = self.infer("a")
         self.assertEqual(a["pid"], self.infer("a")["pid"])
         self.assertEqual(self.request("POST", "/v1/completions", {"model": "unknown"})[0], 404)
+        tokenized = self.infer("a", "/tokenize")
+        self.assertEqual(tokenized["path"], "/tokenize")
         self.assertEqual(a["pid"], self.infer("a")["pid"])
         self.assertEqual(a["env"]["LLAMA_MOE_F_NOCACHE"], "0")
         self.assertNotIn("LLAMA_ARG_THREADS", a["env"])

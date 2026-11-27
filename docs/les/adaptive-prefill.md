@@ -14,6 +14,8 @@ Edit the model configuration in `~/.config/moeshift/config.json`:
 | `args.moe-prefill-bank` | `512` / `256` | Shared expert slots used during prefill. A larger bank can reduce SSD reads, using more memory. |
 | `args.moe-decode-bank` | `0` | Shared expert slots retained during decode; must be smaller than the prefill bank. Decode windows have a separate allocation. |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1` | Overlap prefill expert reads with computation. |
+| `env.LLAMA_MOE_IO_THREADS` | `4` | Parallel expert reads per layer wave, `1..64`. Raise it only when the SSD can serve more concurrent reads. |
+| `env.LLAMA_MOE_SUMMARY` | `0` | Emit one per-request expert/KV summary line. |
 
 The three `args` entries also accept CLI overrides with the corresponding
 `--` names. Runtime tuning is read from JSON, not inherited shell exports.

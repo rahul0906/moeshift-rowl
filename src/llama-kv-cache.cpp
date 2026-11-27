@@ -1118,6 +1118,7 @@ bool llama_kv_cache::ensure_capacity(uint32_t needed) {
     if (!grow_enabled || needed <= allocated_cells) {
         return true;
     }
+    const int64_t grow_start_us = ggml_time_us();
     const uint32_t limit = v_cells[0].size();
     if (needed > limit) {
         return false;
@@ -1187,6 +1188,9 @@ bool llama_kv_cache::ensure_capacity(uint32_t needed) {
             ctxs_bufs[i].second = std::move(next.buf);
         }
         allocated_cells = capacity;
+        if (grow_context) {
+            grow_context->note_kv_growth(ggml_time_us() - grow_start_us);
+        }
         LLAMA_LOG_INFO("KV grow: allocated=%.2f MiB cells=%u/%u\n", total_size()/(1024.0*1024), capacity, limit);
         return true;
     } catch (const std::exception & err) {
@@ -1797,6 +1801,27 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
             const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
             data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
         }
+    }
+}
+
+void llama_kv_cache::set_input_relative_pos_compact(ggml_tensor * q_pos, ggml_tensor * k_pos,
+        const llama_ubatch * ubatch) const {
+    GGML_ASSERT(q_pos->type == GGML_TYPE_F32 && k_pos->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(q_pos->buffer) && ggml_backend_buffer_is_host(k_pos->buffer));
+    GGML_ASSERT(n_stream == 1 && "compact relative positions require a single stream");
+    GGML_ASSERT(q_pos->ne[0] == int64_t(ubatch->n_tokens));
+
+    const auto & cells = v_cells[0];
+    GGML_ASSERT(k_pos->ne[0] <= int64_t(cells.size()));
+
+    // Empty cells are masked out; a very negative position clips to the last table row.
+    auto * k_data = static_cast<float *>(k_pos->data);
+    for (int64_t j = 0; j < k_pos->ne[0]; ++j) {
+        k_data[j] = cells.is_empty(j) ? -1.0e6f : float(cells.pos_get(j));
+    }
+    auto * q_data = static_cast<float *>(q_pos->data);
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        q_data[i] = float(ubatch->pos[i]);
     }
 }
 
@@ -2644,6 +2669,15 @@ void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, int32_t extent) const {
     kv->set_input_relative_pos(dst, ubatch, extent);
+}
+
+void llama_kv_cache_context::set_input_relative_pos_compact(ggml_tensor * q_pos, ggml_tensor * k_pos,
+        const llama_ubatch * ubatch) const {
+    kv->set_input_relative_pos_compact(q_pos, k_pos, ubatch);
+}
+
+uint32_t llama_kv_cache_context::get_n_stream() const {
+    return kv->get_n_stream();
 }
 
 void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {

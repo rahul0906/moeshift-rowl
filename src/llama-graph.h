@@ -991,7 +991,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * relative_table = nullptr,
-            ggml_tensor * relative_pos = nullptr) const;
+            ggml_tensor * relative_pos = nullptr,
+            ggml_tensor * relative_k_pos = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
@@ -1075,7 +1076,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * relative_table = nullptr,
-            ggml_tensor * relative_pos = nullptr) const;
+            ggml_tensor * relative_pos = nullptr,
+            ggml_tensor * relative_k_pos = nullptr) const;
 
     llm_graph_input_attn_cross * build_attn_inp_cross() const;
 

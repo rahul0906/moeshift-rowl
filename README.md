@@ -84,6 +84,26 @@ memory (RSS) for the router and worker peaked at approximately **7.7 GB**.
 System swap stayed at **0 MB** throughout the run.
 [Source and test conditions](https://github.com/davide-troiani/moeshift/issues/7)
 
+### Inkling 2 Mini on M3 Pro (18 GB)
+
+The 26B model (Unsloth UD-Q4_K_XL) ran on a MacBook Pro with an M3 Pro, 18 GB of
+unified memory and the SSD expert preset. The machine was plugged in with the
+usual apps open. Prompt caching was disabled and expert files were warm in the
+macOS file cache.
+
+| Measurement | 298 tokens | 9,528 tokens | 65,536 tokens |
+|---|---:|---:|---:|
+| Prompt processing | 49.0 tok/s* | 150.7 tok/s | 125.7 tok/s |
+| Text generation | **4.95 tok/s** | **4.80 tok/s** | **3.63 tok/s** |
+| Generated tokens | 128 | 128 | 32 |
+| Peak process footprint | - | 9.90 GB | 9.97 GB |
+
+\* Includes the first expert-bank fill. The 64 Ki request briefly raised system
+memory pressure to the warning level without growing swap. The separate
+AtomicChat AD-IQ1_S direct load measured 20.42 tok/s on a 20-token prompt at a
+4,096-token context. These are single-session local measurements, not paired
+releases. [Conditions, commands and limitations](docs/inkling-2-mini-results.md)
+
 [Browse community benchmarks](https://github.com/davide-troiani/moeshift/issues?q=is%3Aissue%20in%3Atitle%20benchmark)
 
 ## Configuration

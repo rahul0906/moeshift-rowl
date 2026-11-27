@@ -6137,7 +6137,8 @@ void kernel_flash_attn_ext_impl(
         device const char * blk,
         device       char * dst,
         device const float * relative_table,
-        device const int   * relative_pos,
+        device const float * relative_pos,
+        device const float * relative_k_pos,
         threadgroup  half * shmem_f16,
         uint3   tgpig,
         ushort  tiisg,
@@ -6334,13 +6335,20 @@ void kernel_flash_attn_ext_impl(
                         if (iq1 + j < args.ne01) {
                             bias = blk_cur == 2 ? half2(0) : pm2[jj][tiisg];
                             const int token = iq3*args.ne01 + iq1 + j;
-                            device const int * pos = relative_pos + (uint64_t) token*args.ne11 + key;
                             device const float * table = relative_table + ((uint64_t) token*args.ne02 + iq2)*args.n_relative;
+                            const int last = args.n_relative - 1;
                             FOR_UNROLL (short i = 0; i < 2; ++i) {
                                 if (key + i >= args.ne11) {
                                     bias[i] = -MAXHALF;
                                 } else if (bias[i] > -MAXHALF) {
-                                    bias[i] = half(table[pos[i]] + float(bias[i]));
+                                    int pos;
+                                    if (args.rel_compact) {
+                                        const int distance = int(relative_pos[token] - relative_k_pos[key + i]);
+                                        pos = (distance < 0 || distance >= last) ? last : distance;
+                                    } else {
+                                        pos = ((device const int *) relative_pos)[(uint64_t) token*args.ne11 + key + i];
+                                    }
+                                    bias[i] = half(table[pos] + float(bias[i]));
                                 }
                             }
                         }
@@ -6799,13 +6807,14 @@ kernel void kernel_flash_attn_ext(
         device const char * blk [[buffer(7)]],
         device       char * dst [[buffer(8)]],
         device const float * relative_table [[buffer(9), function_constant(FC_flash_attn_ext_has_relative)]],
-        device const int   * relative_pos [[buffer(10), function_constant(FC_flash_attn_ext_has_relative)]],
+        device const float * relative_pos [[buffer(10), function_constant(FC_flash_attn_ext_has_relative)]],
+        device const float * relative_k_pos [[buffer(11), function_constant(FC_flash_attn_ext_has_relative)]],
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
 #define FWD_TMPL q_t, q4_t, q8x8_t, k_t, k4x4_t, k8x8_t, v_t, v4x4_t, v8x8_t, qk_t, qk8x8_t, s_t, s2_t, s8x8_t, o_t, o4_t, o8x8_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
-#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, relative_table, relative_pos, shmem_f16, tgpig, tiisg, sgitg
+#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, relative_table, relative_pos, relative_k_pos, shmem_f16, tgpig, tiisg, sgitg
     switch (FC_flash_attn_ext_nsg) {
       // note: disabled cases to reduce library load time
       //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS); break;

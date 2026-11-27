@@ -122,6 +122,11 @@ struct llama_context {
     int32_t get_moe_lookahead_prefetch_depth() const;
     void park_moe_expert_memory();
     void prewarm_moe_experts();
+    // Emit one machine-readable expert/KV summary for the request that just finished.
+    // Enabled with LLAMA_MOE_SUMMARY=1; counters are reset to the new snapshot afterwards.
+    void print_moe_request_summary(int32_t prompt_n, int32_t generated_n);
+    // Internal instrumentation: called by llama_kv_cache when a growth copy completes.
+    void note_kv_growth(int64_t ns);
     // 0 restores hparams top-k. Clamped to [1, hparams.n_expert_used].
     void set_n_expert_used(int32_t n);
     int32_t n_expert_used() const;
@@ -282,6 +287,31 @@ private:
 
     const llama_model & model;
     std::unique_ptr<llama_moe_slot_runtime> moe_slots;
+
+    struct moe_summary_state {
+        int64_t process = 0;
+        int64_t readids = 0;
+        int64_t install = 0;
+        int64_t writeids = 0;
+        int64_t miss = 0;
+        int64_t bytes = 0;
+        int64_t unique = 0;
+        int64_t prefetch_read = 0;
+        int64_t prefetch_published = 0;
+        int64_t prefetch_used = 0;
+        int64_t prefetch_wait = 0;
+        int64_t prefetch_wait_ns = 0;
+        int64_t prefetch_skipped = 0;
+        int64_t decode_miss = 0;
+        int64_t decode_bytes = 0;
+        int64_t prefill_miss = 0;
+        int64_t prefill_bytes = 0;
+        int64_t kv_grow_events = 0;
+        int64_t kv_grow_ns = 0;
+    } moe_summary;
+    int64_t moe_kv_grow_events = 0;
+    int64_t moe_kv_grow_ns = 0;
+    int64_t moe_scratch_peak = 0;
 
     llama_cparams cparams;
 

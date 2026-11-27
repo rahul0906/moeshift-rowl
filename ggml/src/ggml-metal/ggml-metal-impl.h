@@ -148,6 +148,7 @@ struct ggml_metal_kargs_inkling_situ {
 // Optional sources of the tiled Metal Flash Attention kernel.
 #define GGML_METAL_FA_REL_TABLE 5
 #define GGML_METAL_FA_REL_POS   6
+#define GGML_METAL_FA_REL_KPOS  7
 
 #define OP_FLASH_ATTN_EXT_VEC_NQPSG 1
 #define OP_FLASH_ATTN_EXT_VEC_NCPSG 32
@@ -436,6 +437,7 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_relative;
+    int32_t  rel_compact;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {

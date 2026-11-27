@@ -331,9 +331,13 @@ claim of bit-identical output across every backend and graph configuration.
 
 The runtime reports prompt-processing and generation timings, expert-cache
 activity, I/O volume and phase diagnostics. Expert diagnostics are quiet by
-default and can be enabled through the JSON configuration. Logical cache hits, read
-bytes, allocated memory and physical footprint answer different operational
-questions and should be interpreted separately.
+default and can be enabled through the JSON configuration. Set
+`env.LLAMA_MOE_SUMMARY` to `1` to add one `moeshift: request-summary` line per
+finished request: expert management time, demand reads, prefetch reads,
+publication and use, exposed lookahead wait, KV growth events and peak graph
+scratch. The line is a per-request delta; restarting the worker resets it.
+Logical cache hits, read bytes, allocated memory and physical footprint answer
+different operational questions and should be interpreted separately.
 
 Performance depends on prompt length, cache state, SSD throughput, available
 memory and GPU behavior. The repository README presents measured benchmarks;

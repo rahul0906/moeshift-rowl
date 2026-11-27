@@ -6,22 +6,60 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 // Looped graph and relative attention adapted from llama.cpp #32217, #32429 and #32694.
 namespace {
+static bool has_metal_backend(ggml_backend_sched_t sched) {
+    if (!sched) {
+        return false;
+    }
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        auto * backend = ggml_backend_sched_get_backend(sched, i);
+        auto * device = backend ? ggml_backend_get_device(backend) : nullptr;
+        if (device && std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "MTL") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 class inkling_relative_positions : public llm_graph_input_i {
 public:
     inkling_relative_positions(ggml_context * ctx, const llama_memory_hybrid_iswa_context * memory,
-            int64_t n_tokens, int32_t extent_full, int32_t extent_swa) :
-        extent_full(extent_full), extent_swa(extent_swa), memory(memory) {
-        full = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, memory->get_attn()->get_base()->get_n_kv(), n_tokens);
-        swa = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, memory->get_attn()->get_swa()->get_n_kv(), n_tokens);
-        ggml_set_input(full);
-        ggml_set_input(swa);
+            int64_t n_tokens, int32_t extent_full, int32_t extent_swa, bool compact) :
+        compact(compact), extent_full(extent_full), extent_swa(extent_swa), memory(memory) {
+        const auto * base_ctx = memory->get_attn()->get_base();
+        const auto * swa_ctx  = memory->get_attn()->get_swa();
+        if (compact) {
+            full_q = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_tokens);
+            full_k = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, base_ctx->get_n_kv());
+            swa_q  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_tokens);
+            swa_k  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, swa_ctx->get_n_kv());
+            ggml_set_input(full_q);
+            ggml_set_input(full_k);
+            ggml_set_input(swa_q);
+            ggml_set_input(swa_k);
+        } else {
+            full = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, base_ctx->get_n_kv(), n_tokens);
+            swa  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, swa_ctx->get_n_kv(), n_tokens);
+            ggml_set_input(full);
+            ggml_set_input(swa);
+        }
     }
 
     void set_input(const llama_ubatch * ubatch) override {
+        if (compact) {
+            if (full_q->buffer && full_k->buffer) {
+                memory->get_attn()->get_base()->set_input_relative_pos_compact(full_q, full_k, ubatch);
+            }
+            if (swa_q->buffer && swa_k->buffer) {
+                memory->get_attn()->get_swa()->set_input_relative_pos_compact(swa_q, swa_k, ubatch);
+            }
+            return;
+        }
         if (full->buffer) {
             memory->get_attn()->get_base()->set_input_relative_pos(full, ubatch, extent_full);
         }
@@ -32,13 +70,27 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         memory = static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx);
-        return full->ne[0] == memory->get_attn()->get_base()->get_n_kv() &&
-                swa->ne[0] == memory->get_attn()->get_swa()->get_n_kv() &&
-                full->ne[1] == params.ubatch.n_tokens;
+        const auto * base_kv = memory->get_attn()->get_base();
+        const auto * swa_kv  = memory->get_attn()->get_swa();
+        if (compact) {
+            return full_q->ne[0] == params.ubatch.n_tokens &&
+                    swa_q->ne[0]  == params.ubatch.n_tokens &&
+                    full_k->ne[0] == base_kv->get_n_kv() &&
+                    swa_k->ne[0]  == swa_kv->get_n_kv();
+        }
+        return full->ne[0] == base_kv->get_n_kv() &&
+                full->ne[1] == params.ubatch.n_tokens &&
+                swa->ne[0]  == swa_kv->get_n_kv() &&
+                swa->ne[1]  == params.ubatch.n_tokens;
     }
 
     ggml_tensor * full = nullptr;
     ggml_tensor * swa = nullptr;
+    ggml_tensor * full_q = nullptr;
+    ggml_tensor * full_k = nullptr;
+    ggml_tensor * swa_q = nullptr;
+    ggml_tensor * swa_k = nullptr;
+    bool compact = false;
 
 private:
     const int32_t extent_full;
@@ -375,9 +427,24 @@ ggml_tensor * llama_model_inkling2_loop::graph::build_inputs() {
     recr = memory_input->get_recr();
 
     const auto * memory = static_cast<const llama_memory_hybrid_iswa_context *>(mctx);
-    auto positions = std::make_unique<inkling_relative_positions>(ctx0, memory, n_tokens, inkling.relative_extent, hparams.n_swa);
-    rel_pos[0] = positions->full;
-    rel_pos[1] = positions->swa;
+    // Diagnostic escape hatch for parity checks and for backends without the compact path.
+    static const bool dense_relative = [] {
+        const char * value = std::getenv("LLAMA_MOE_REL_POS_DENSE");
+        return value && *value && *value != '0';
+    }();
+    const bool compact = !dense_relative && cparams.offload_kqv && has_metal_backend(sched) &&
+            memory->get_attn()->get_base()->get_n_stream() == 1 &&
+            memory->get_attn()->get_swa()->get_n_stream() == 1;
+    auto positions = std::make_unique<inkling_relative_positions>(ctx0, memory, n_tokens, inkling.relative_extent, hparams.n_swa, compact);
+    if (compact) {
+        rel_pos[0] = positions->full_q;
+        rel_pos[1] = positions->swa_q;
+        rel_pos_k[0] = positions->full_k;
+        rel_pos_k[1] = positions->swa_k;
+    } else {
+        rel_pos[0] = positions->full;
+        rel_pos[1] = positions->swa;
+    }
     res->add_input(std::move(positions));
 
     ggml_tensor * inp_pos = build_inp_pos();
@@ -491,7 +558,7 @@ ggml_tensor * llama_model_inkling2_loop::graph::build_layer(int il, int ip, ggml
 
         cur = build_attn(attn,
                 nullptr, nullptr, nullptr,
-                Qcur, Kcur, Vcur, nullptr, sinks, nullptr, 1.0f/sqrtf(n_embd_head), il, table, rel_pos[is_swa]);
+                Qcur, Kcur, Vcur, nullptr, sinks, nullptr, 1.0f/sqrtf(n_embd_head), il, table, rel_pos[is_swa], rel_pos_k[is_swa]);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0], layer.wqkv_gate_s)));
         cur = convolve(build_lora_mm(layer.wo, cur, layer.wo_s), extra.attn_post_conv, nullptr, state, history, 2*n_embd_k_gqa);

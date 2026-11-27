@@ -2209,7 +2209,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * relative_table,
-         ggml_tensor * relative_pos) const {
+         ggml_tensor * relative_pos,
+         ggml_tensor * relative_k_pos) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -2224,8 +2225,26 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     const auto dense_relative_mask = [&]() {
         GGML_ASSERT(relative_pos && kq_mask);
+        // Compact positions (single-stream caches) describe queries and cells separately.
+        // Materialize the distance tile only for paths that cannot read them directly.
+        ggml_tensor * positions = relative_pos;
+        if (relative_k_pos) {
+            const int64_t n_kv     = k->ne[1];
+            const int64_t n_tokens = q->ne[1];
+            GGML_ASSERT(relative_pos->ne[0] == n_tokens && relative_k_pos->ne[0] == n_kv);
+            GGML_ASSERT(relative_table && relative_table->ne[0] > 1);
+            auto * qp = ggml_reshape_2d(ctx0, relative_pos,   1,    n_tokens);
+            auto * kp = ggml_reshape_2d(ctx0, relative_k_pos, n_kv, 1);
+            auto * kp_tile = ggml_repeat(ctx0, kp, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_kv, n_tokens));
+            auto * distances = ggml_sub(ctx0, kp_tile, ggml_repeat(ctx0, qp,
+                        ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_kv, n_tokens)));
+            distances = ggml_scale(ctx0, distances, -1.0f);
+            distances = ggml_clamp(ctx0, distances, 0.0f, float(relative_table->ne[0] - 1));
+            positions = ggml_cast(ctx0, distances, GGML_TYPE_I32);
+            cb(positions, "rel_pos", il);
+        }
         auto * table = ggml_cont(ctx0, ggml_permute(ctx0, relative_table, 1, 0, 2, 3));
-        auto * bias = ggml_get_rows(ctx0, table, relative_pos);
+        auto * bias = ggml_get_rows(ctx0, table, positions);
         bias = ggml_reshape_4d(ctx0, bias, q->ne[2], k->ne[1], q->ne[1], n_stream);
         bias = ggml_cont(ctx0, ggml_permute(ctx0, bias, 2, 0, 1, 3));
         cb(bias, "kq_b", il);
@@ -2272,6 +2291,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                     ggml_backend_dev_supports_op(device, cur)) {
                 cur->src[GGML_METAL_FA_REL_TABLE] = relative_table;
                 cur->src[GGML_METAL_FA_REL_POS]   = relative_pos;
+                cur->src[GGML_METAL_FA_REL_KPOS]  = relative_k_pos;
             } else {
                 cur->src[3] = dense_relative_mask();
             }
@@ -2730,7 +2750,8 @@ ggml_tensor * llm_graph_context::build_attn(
             float     kq_scale,
             int       il,
         ggml_tensor * relative_table,
-        ggml_tensor * relative_pos) const {
+        ggml_tensor * relative_pos,
+        ggml_tensor * relative_k_pos) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * k_rot = is_swa ? inp->self_k_rot_swa : inp->self_k_rot;
@@ -2783,7 +2804,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il, relative_table, relative_pos);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il, relative_table, relative_pos, relative_k_pos);
     cb(cur, "kqv_out", il);
 
     if (v_rot) {

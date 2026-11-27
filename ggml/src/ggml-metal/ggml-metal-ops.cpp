@@ -2832,12 +2832,21 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
     const auto * relative_table = op->src[GGML_METAL_FA_REL_TABLE];
     const auto * relative_pos   = op->src[GGML_METAL_FA_REL_POS];
+    const auto * relative_k_pos = op->src[GGML_METAL_FA_REL_KPOS];
     if (relative_table) {
         GGML_ASSERT(has_mask && !ggml_metal_op_flash_attn_ext_use_vec(op));
         GGML_ASSERT(ggml_is_contiguous(relative_table) && relative_table->type == GGML_TYPE_F32 &&
                     relative_table->ne[1] == ne02 && relative_table->ne[2] == int64_t(ne01)*ne03);
-        GGML_ASSERT(relative_pos && ggml_is_contiguous(relative_pos) && relative_pos->type == GGML_TYPE_I32 &&
-                    relative_pos->ne[0] == ne11 && relative_pos->ne[1] == int64_t(ne01)*ne03);
+        if (relative_k_pos) {
+            // Compact form: query positions for each token and one position per KV cell.
+            GGML_ASSERT(relative_pos && ggml_is_contiguous(relative_pos) && relative_pos->type == GGML_TYPE_F32 &&
+                        relative_pos->ne[0] == int64_t(ne01)*ne03);
+            GGML_ASSERT(ggml_is_contiguous(relative_k_pos) && relative_k_pos->type == GGML_TYPE_F32 &&
+                        relative_k_pos->ne[0] == ne11);
+        } else {
+            GGML_ASSERT(relative_pos && ggml_is_contiguous(relative_pos) && relative_pos->type == GGML_TYPE_I32 &&
+                        relative_pos->ne[0] == ne11 && relative_pos->ne[1] == int64_t(ne01)*ne03);
+        }
     }
 
     if (!ggml_metal_op_flash_attn_ext_use_vec(op)) {
@@ -2989,6 +2998,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.n_head_log2   =*/ n_head_log2,
             /*.logit_softcap =*/ logit_softcap,
             /*.n_relative   =*/ relative_table ? int32_t(relative_table->ne[0]) : 0,
+            /*.rel_compact  =*/ relative_k_pos ? 1 : 0,
         };
 
         auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nsg);
@@ -3006,6 +3016,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         if (relative_table) {
             ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(relative_table), 9);
             ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(relative_pos),  10);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(relative_k_pos ? relative_k_pos : relative_pos), 11);
         }
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);

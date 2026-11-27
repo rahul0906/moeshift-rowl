@@ -5,12 +5,14 @@
 
 #include <cpp-httplib/httplib.h>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <system_error>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -227,7 +229,8 @@ void validate_config(const json & config, const std::filesystem::path & base, st
     const std::set<std::string> allowed_env{
         "LLAMA_GPU_KEEPALIVE", "LLAMA_MOE_DECODE_WINDOW", "LLAMA_MOE_LOOKAHEAD_PREFETCH",
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
-        "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET"};
+        "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET",
+        "LLAMA_MOE_IO_THREADS", "LLAMA_MOE_SUMMARY", "LLAMA_MOE_REL_POS_DENSE"};
     for (const auto & entry : models.items()) {
         scalar(entry.key());
         check_keys(entry.value(), {"args", "env"});
@@ -255,6 +258,13 @@ void validate_config(const json & config, const std::filesystem::path & base, st
             }
         }
         for (const auto & value : env.items()) { scalar(value.value()); }
+        if (env.contains("LLAMA_MOE_IO_THREADS")) {
+            const auto value = scalar(env.at("LLAMA_MOE_IO_THREADS"));
+            int threads = 0;
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), threads);
+            require(error == std::errc() && end == value.data() + value.size() && threads >= 1 && threads <= 64,
+                    "LLAMA_MOE_IO_THREADS must be an integer in 1..64");
+        }
         if (env.contains("LLAMA_MOE_PROTECTED_SLOTS") && scalar(env.at("LLAMA_MOE_PROTECTED_SLOTS")) != "0") {
             require(env.contains("LLAMA_MOE_DECODE_WINDOW") && scalar(env.at("LLAMA_MOE_DECODE_WINDOW")) == "12" &&
                     env.contains("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH") && scalar(env.at("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH")) == "3" &&
@@ -351,6 +361,9 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
         };
         http.post("/v1/chat/completions", infer);
         http.post("/v1/completions", infer);
+        // Tokenization uses the loaded model's vocabulary; it helps local experiments build
+        // exact token-ID fixtures without a separate tokenizer dependency.
+        http.post("/tokenize", infer);
         require(http.start(), "HTTP startup failed");
         http.is_ready.store(true);
         std::cerr << "moeshift: version " << MOESHIFT_VERSION << '\n';

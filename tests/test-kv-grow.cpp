@@ -58,4 +58,40 @@ int main() {
     llama_kv_cache eager(*model, hp, GGML_TYPE_F32, GGML_TYPE_F32, true, false, true,
             8192, 1, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr);
     check(eager.get_size() == 8192);
+
+    // Compact relative positions: query positions and one position per occupied KV cell.
+    llama_kv_cache cache(*model, hp, GGML_TYPE_F32, GGML_TYPE_F32, false, false, true,
+            8192, 1, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr);
+    llama_kv_cache::slot_info sinfo;
+    sinfo.s0 = sinfo.s1 = 0;
+    sinfo.resize(1);
+    sinfo.strm = {0};
+    sinfo.idxs[0] = {0, 1, 2};
+    std::vector<llama_pos> positions = {10, 11, 12};
+    std::vector<int32_t> n_seq_id = {1, 1, 1};
+    llama_seq_id seq = 0;
+    std::vector<llama_seq_id *> seq_ids = {&seq, &seq, &seq};
+    llama_ubatch ubatch{};
+    ubatch.n_tokens = ubatch.n_seq_tokens = ubatch.n_seqs = ubatch.n_seqs_unq = 3;
+    ubatch.n_pos = 1;
+    ubatch.pos = positions.data();
+    ubatch.n_seq_id = n_seq_id.data();
+    ubatch.seq_id = seq_ids.data();
+    cache.apply_ubatch(sinfo, ubatch);
+    ggml_init_params tensors = { 16*ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr tensor_ctx(ggml_init(tensors));
+    auto * q = ggml_new_tensor_1d(tensor_ctx.get(), GGML_TYPE_F32, ubatch.n_tokens);
+    auto * k = ggml_new_tensor_1d(tensor_ctx.get(), GGML_TYPE_F32, 8);
+    ggml_backend_buffer_ptr q_buf(ggml_backend_alloc_ctx_tensors_from_buft(tensor_ctx.get(), ggml_backend_cpu_buffer_type()));
+    check(q_buf != nullptr);
+    cache.set_input_relative_pos_compact(q, k, &ubatch);
+    const auto * q_data = static_cast<const float *>(q->data);
+    const auto * k_data = static_cast<const float *>(k->data);
+    for (int i = 0; i < 3; ++i) {
+        check(q_data[i] == float(positions[i]));
+        check(k_data[i] == float(positions[i]));
+    }
+    for (int i = 3; i < 8; ++i) {
+        check(k_data[i] < -1.0e5f);
+    }
 }

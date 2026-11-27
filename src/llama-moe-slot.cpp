@@ -585,6 +585,11 @@ struct llama_moe_slot_runtime::impl {
         std::atomic<int64_t>  pread_ns{0};
     };
 
+    struct phase_stats {
+        std::atomic<uint64_t> miss{0};
+        std::atomic<uint64_t> bytes{0};
+    };
+
     /// 每层「下一步预测会用到的专家」列表，由上一层 arm() 写入、本层 process() 消费。
     /// 用途是**零 I/O 成本**地改进淘汰：预测会用的条目不该被换出去。
     std::vector<std::vector<int32_t>> predicted;
@@ -2247,6 +2252,8 @@ install_timing start_demand(
     std::mutex fd_mutex;
     std::mutex io_mutex;
     io_stats stats;
+    phase_stats decode_stats;
+    phase_stats prefill_stats;
     lookahead_expert_prefetch lookahead;
     ggml_tensor * lookahead_pending = nullptr;
 
@@ -2624,6 +2631,20 @@ llama_moe_slot_runtime::counters llama_moe_slot_runtime::counters_snapshot() con
     c.miss     = (int64_t) pimpl->stats.n_miss.load(std::memory_order_relaxed);
     c.bytes    = (int64_t) pimpl->stats.n_bytes.load(std::memory_order_relaxed);
     c.unique   = pimpl->unique_sum.load(std::memory_order_relaxed);
+    c.prefetch_read          = (int64_t) pimpl->lookahead.n_pred_read.load(std::memory_order_relaxed);
+    c.prefetch_published     = (int64_t) pimpl->lookahead.n_pred_published.load(std::memory_order_relaxed);
+    c.prefetch_used          = (int64_t) pimpl->lookahead.n_used_from_pf.load(std::memory_order_relaxed);
+    c.prefetch_wait          = (int64_t) pimpl->lookahead.n_waits.load(std::memory_order_relaxed);
+    c.prefetch_wait_ns       = pimpl->lookahead.n_wait_ns.load(std::memory_order_relaxed);
+    c.prefetch_skipped       = (int64_t) pimpl->lookahead.n_arm_skipped.load(std::memory_order_relaxed);
+    c.prefetch_predict_only  = (int64_t) pimpl->lookahead.n_predict_only.load(std::memory_order_relaxed);
+    c.prefetch_evict_saved   = (int64_t) pimpl->lookahead.n_evict_saved.load(std::memory_order_relaxed);
+    c.prefetch_evict_forced  = (int64_t) pimpl->lookahead.n_evict_forced.load(std::memory_order_relaxed);
+    c.prefetch_cached        = (int64_t) pimpl->lookahead.n_pred_cached.load(std::memory_order_relaxed);
+    c.decode_miss            = (int64_t) pimpl->decode_stats.miss.load(std::memory_order_relaxed);
+    c.decode_bytes           = (int64_t) pimpl->decode_stats.bytes.load(std::memory_order_relaxed);
+    c.prefill_miss           = (int64_t) pimpl->prefill_stats.miss.load(std::memory_order_relaxed);
+    c.prefill_bytes          = (int64_t) pimpl->prefill_stats.bytes.load(std::memory_order_relaxed);
     return c;
 }
 
@@ -3033,6 +3054,13 @@ void llama_moe_slot_runtime::process(
     const int n_used = (int) expert_ids->ne[0];
     const int n_miss = (int) pending.size();
     const int n_hit = n_unique - n_miss;
+    if (n_tokens <= 1) {
+        pimpl->decode_stats.miss.fetch_add(n_miss, std::memory_order_relaxed);
+        pimpl->decode_stats.bytes.fetch_add(timing.bytes, std::memory_order_relaxed);
+    } else {
+        pimpl->prefill_stats.miss.fetch_add(n_miss, std::memory_order_relaxed);
+        pimpl->prefill_stats.bytes.fetch_add(timing.bytes, std::memory_order_relaxed);
+    }
 
     if (layer == 0) {
         if (pimpl->cur.n_layers > 0) {

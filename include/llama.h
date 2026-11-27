@@ -1003,6 +1003,11 @@ extern "C" {
     // Must be called while no decode is in flight (e.g. after the vision encoder is unloaded).
     LLAMA_API void llama_moe_prewarm_experts(struct llama_context * ctx);
 
+    // Print one machine-readable line with the expert, prefetch and KV-growth counters
+    // accumulated since the previous call (or since context creation). Enable with
+    // LLAMA_MOE_SUMMARY=1 in the model configuration's env object. No-op without experts.
+    LLAMA_API void llama_moe_request_summary(struct llama_context * ctx, int32_t prompt_n, int32_t generated_n);
+
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()
     LLAMA_API void llama_set_embeddings(struct llama_context * ctx, bool embeddings);

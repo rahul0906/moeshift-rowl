@@ -50,6 +50,20 @@ public:
         int64_t miss;       // 本次前向真正 miss 的 (行, 专家) 次数（各层累计）
         int64_t bytes;      // 本次前向真正读到的字节（各层累计）
         int64_t unique;     // 本次前向各层专家**并集**大小之和（= 实际要做的 matvec 次数）
+        int64_t prefetch_read;      // lookahead reads issued
+        int64_t prefetch_published; // lookahead reads completed and published
+        int64_t prefetch_used;      // demanded experts served from the prefetch region
+        int64_t prefetch_wait;      // times the main path blocked on lookahead
+        int64_t prefetch_wait_ns;   // time blocked on lookahead
+        int64_t prefetch_skipped;   // lookahead jobs skipped because the previous one was active
+        int64_t prefetch_predict_only;
+        int64_t prefetch_evict_saved;
+        int64_t prefetch_evict_forced;
+        int64_t prefetch_cached;
+        int64_t decode_miss;
+        int64_t decode_bytes;
+        int64_t prefill_miss;
+        int64_t prefill_bytes;
     };
     counters counters_snapshot() const;
 

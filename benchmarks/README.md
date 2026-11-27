@@ -118,3 +118,231 @@ No model is required for the fake-server integration tests:
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 tests/test-benchmarks.py
 ```
+
+## Local experiment suites (opt-in)
+
+The runner also contains a reusable local experiment harness for the measurement
+plan in [docs/inkling-2-mini-performance-plan.md](../docs/inkling-2-mini-performance-plan.md).
+It is separate from the community protocol: using no new flags keeps the
+commands and `moeshift-community-v1` report above unchanged. Local reports use their own
+protocol (`moeshift-experiment-v1`) and may contain absolute paths, effective
+configuration and machine state. Keep them local and do not attach them to the
+public benchmark issue; use the community report for sharing.
+
+### Commands
+
+```sh
+# Fake-server-compatible protocol checks; --config is enough without a profile.
+python3 benchmarks/run.py --suite smoke --binary ./build/bin/moeshift \
+    --config ./configs/inkling-2-mini.json --output-dir benchmarks/experiments
+
+# Screening and finalist performance runs.
+python3 benchmarks/run.py --suite performance --binary ./build/bin/moeshift \
+    --profile inkling-profile.json --output-dir benchmarks/experiments --repetitions 3
+python3 benchmarks/run.py --suite performance --binary ./build/bin/moeshift \
+    --profile inkling-profile.json --output-dir benchmarks/experiments --finalists
+
+# Context ladder, KV growth boundary and over-limit cleanup.
+python3 benchmarks/run.py --suite context --binary ./build/bin/moeshift \
+    --profile inkling-profile.json --output-dir benchmarks/experiments
+
+# Incremental coding-agent turns with cached and fresh continuations.
+python3 benchmarks/run.py --suite conversation --binary ./build/bin/moeshift \
+    --profile inkling-profile.json --output-dir benchmarks/experiments
+
+# Compare two saved reports; no server or model is started.
+python3 benchmarks/run.py --compare first.json second.json --output-dir benchmarks/experiments
+
+# Retry only the cases that did not pass in the newest matching report.
+python3 benchmarks/run.py --suite context --profile inkling-profile.json \
+    --output-dir benchmarks/experiments --resume
+```
+
+`--output-dir` is required for a suite. A report is never overwritten: each run
+chooses a new `experiment-<suite>-<alias>-<timestamp>.json`, with a numeric
+suffix if needed. `--resume` is the explicit exception: it updates the newest
+report with the same suite, profile hash, base configuration hash and alias, and
+repeats only cases whose previous outcome was not `pass`. A conversation
+variant that is incomplete is replayed from its first turn because prompt-cache
+state cannot be resumed without the earlier requests.
+
+The harness owns only the processes it starts. It refuses an occupied port,
+starts the server with a temporary copy of the MoEShift JSON configuration, and
+stops that process group on success, failure, SIGINT or SIGTERM. Runtime tuning
+stays in MoEShift JSON. The profile supplies workloads and optional per-case
+variants; the harness copies the selected model configuration, resolves model
+and expert paths to absolute paths, changes only the case variant, and removes the
+temporary directory. Supported variants are `args.ctx-size`,
+`args.ctx-checkpoints`, `args.prefill-max-tokens`, `args.threads`,
+`args.cache-type-k`, `args.cache-type-v`, and the expert environment keys
+`LLAMA_MOE_PROTECTED_SLOTS`, `LLAMA_GPU_KEEPALIVE`, `LLAMA_MOE_IO_THREADS`,
+`LLAMA_MOE_PREFETCH_READ`, `LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`,
+`LLAMA_MOE_LOOKAHEAD_PREFETCH`, `LLAMA_MOE_PREFILL_PIPELINE` and the
+`LLAMA_MOE_REL_POS_DENSE` parity switch. For SSD expert
+profiles the harness also adds `LLAMA_MOE_SUMMARY=1` to the temporary
+configuration so every request produces one per-request diagnostics line.
+
+### Model profile format
+
+Profiles are JSON and are separate from the MoEShift configuration. Relative
+paths resolve from the profile file; model and expert paths normally live in the
+base MoEShift JSON and may be relative to that file. Keep absolute GGUF paths in
+the MoEShift JSON as usual.
+
+```json
+{
+  "schema_version": 1,
+  "model": {
+    "alias": "inkling-2-mini",
+    "config": "/absolute/path/to/configs/inkling-2-mini.json",
+    "gguf": "/absolute/path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+    "gguf_hash": "sampled"
+  },
+  "fixtures": {
+    "code": {"path": "/absolute/path/to/code-or-log.txt"},
+    "prose": {"path": "/absolute/path/to/prose.txt"},
+    "code_exact": {
+      "path": "/absolute/path/to/code-or-log.txt",
+      "tokens_path": "/absolute/path/to/code-8192.tokens.json"
+    }
+  },
+  "timeouts": {"startup": 60, "request": 1800, "cleanup": 10},
+  "limits": {"max_swap_growth_bytes": 1073741824},
+  "workloads": {
+    "smoke": {"prompt": "Reply with the single word READY.", "max_tokens": 16},
+    "performance": {
+      "fixtures": ["code", "prose"],
+      "occupancies": ["short", 8192, 32768, "near_limit"],
+      "screen_tokens": 128,
+      "finalist_tokens": 512,
+      "repetitions": 3
+    },
+    "context": {
+      "rungs": [65536, 98304, 131072, 196608, 262144],
+      "max_context": 262144,
+      "output_tokens": 64,
+      "headroom_tokens": 512,
+      "fixture": "prose",
+      "retrieval_rungs": [65536]
+    },
+    "conversation": {
+      "turns": ["Add cancellation cleanup.", "Add a timeout path."],
+      "max_tokens": 64,
+      "checkpoints": [1, 0]
+    }
+  }
+}
+```
+
+`model.gguf` is optional; when omitted the harness uses the selected model's
+`args.model`. If present it must resolve to the same file, and is used for the
+snapshot identity. `gguf_hash` is `sampled` by default (SHA-256 over the file size,
+first MiB and last MiB) and may be `full`. The expert manifest is identified
+from `args.moe-experts` unless `model.experts` overrides it.
+
+A fixture has a `path` (UTF-8 text), a `tokens` array, or a `tokens_path` file
+containing a JSON array of token IDs. Token IDs are specific to the selected
+GGUF vocabulary; there is no tokenizer implementation and no dependency.
+The router exposes `/tokenize` for the loaded model so an array can be produced
+once with the same vocabulary:
+
+```sh
+curl -s http://127.0.0.1:8080/tokenize -H 'Content-Type: application/json' \
+  -d '{"model":"inkling-2-mini","content":"your fixture text"}' > fixture.tokens.json
+```
+
+The response's `tokens` array can be stored in the profile (`tokens_path`) or
+trimmed to the exact occupancy for an exact-length case. The harness still
+validates the processed count the server reports.
+`expected_tokens` may assert the saved array length. When a stable exact
+occupancy matters, use the token array: the harness sends it to
+`/v1/completions` and requires the reported `prompt_n` to match. Otherwise it
+builds deterministic text from the fixture and records the actual processed
+count, which can vary with the model's tokenizer. Built-in `code` and `prose`
+fixtures exist for profiles that do not supply fixture files; their identities
+are recorded as `builtin`.
+
+Workload fields are optional and have defaults:
+
+- `smoke`: `prompt`, `max_tokens`, `recovery_timeout`, optional `variant`.
+- `performance`: `fixtures`, `occupancies` (`short`, a token count, or
+  `near_limit`), `short_tokens`, `screen_tokens`, `finalist_tokens`,
+  `repetitions`, `near_limit_margin`, `chars_per_token`, optional `variant`, or
+  an explicit `cases` array with `fixture`, `occupancy`, `requested_tokens`,
+  `stream`, `cache_prompt` and `variant`.
+- `context`: `rungs`, `max_context`, `output_tokens`, `headroom_tokens`,
+  `fixture`, `retrieval`, `retrieval_rungs`, `retrieval_values`,
+  `retrieval_max_tokens`, `growth_occupancy`, `over_limit`,
+  `prompt_tolerance`, `chars_per_token`, optional `variant`. The default
+  `max_context` is the base configuration's `ctx-size`; raise it explicitly to
+  test deeper rungs.
+- `conversation`: `system`, `prefix`, `turns`, `max_tokens`, `checkpoints`,
+  optional `variant`.
+
+The performance suite measures short, 8 Ki, 32 Ki and near-limit occupancy with
+128 generated tokens by default, or the finalist length (512) with
+`--finalists`. Throughput cases set `cache_prompt: false` and require
+`cache_n == 0`. A fresh worker is started per case; its startup is recorded
+separately and excluded from the measured repetitions.
+
+The context suite validates 64 Ki first, then each configured rung. It checks
+the actual processed prompt count against exact token fixtures (or a tolerance
+for text), the requested output length, a clean finish and retrieval of three
+known values near the beginning, middle and end. A KV growth case records
+growth events parsed from worker stderr, and an over-limit request must fail
+with an HTTP error and be followed by a successful normal request. Deeper rungs
+are marked skipped after a failed rung.
+
+The conversation suite uses `/v1/chat/completions` with `temperature: 0`,
+`seed: 42` and `chat_template_kwargs.enable_thinking: false`. Turns append user
+messages to a shared system/prefix conversation so the previous prompt remains
+a prefix. Each checkpoint variant runs cached continuations and a fresh
+evaluation of the final conversation. A cached turn whose `cache_n` is zero is
+annotated: hybrid or recurrent memory can force full re-processing, in which
+case the cached and fresh turns are equal-cost controls rather than a cache
+comparison.
+
+### Report fields
+
+The local report is `moeshift-experiment-v1`, `schema_version` 1, and contains:
+
+- `model`: alias, profile and base-config paths and hashes, GGUF snapshot
+  identity (per shard), expert manifest identity, fixture identities and the
+  base effective configuration.
+- `environment`: git revision and dirty state, build flags found in a nearby
+  `CMakeCache.txt`, binary identity, macOS version, CPU machine, Python version,
+  power source and Low Power Mode, free disk space, memory and swap state.
+- Per case: workload, configuration variant and hash, outcome, reasons, notes,
+  server startup and worker startup, measured repetitions, median timings,
+  prefill/decode tok/s, time to first content token, inter-token latency,
+  end-to-end time, actual input/cached/generated counts, peak worker physical
+  footprint from macOS `footprint` where available (with `ps -o rss` as a
+  labelled fallback), memory pressure and swap change,
+  KV growth events, runtime expert read bytes, expert bytes per generated token,
+  cache hits/misses, exposed lookahead/prefetch wait, peak graph scratch, and the
+  effective settings. Demand-read wait is not separately exposed by the runtime.
+- Outcomes: `pass`, `unsupported` (including every skipped case),
+  `timeout`, `memory_pressure`, `truncation`, `correctness_mismatch`,
+  `interrupted`, or `failed`. Partial reports are written after every case and
+  on interruption/failure, so `--resume` can continue a ladder.
+
+Runtime expert read bytes are not physical SSD traffic. The report labels them
+separately and leaves physical traffic null unless it can be attributed; the
+worker diagnostics do not expose it.
+
+### Comparing two reports
+
+`--compare A B` loads both reports, matches cases by model alias, workload,
+occupied depth and cache/checkpoint conditions, and prints absolute and percent
+deltas for speed, latency and footprint. It identifies cases only in one report,
+failed cases, skipped cases and cases that cannot be compared (for example after
+a model alias change). Incomparable cases do not change the exit status; only a
+missing or invalid report does. Adding `--output-dir` also writes a
+`comparison-<timestamp>.json` file without overwriting an existing one.
+
+The fake-server checks for both the community runner and the local suites need
+no model:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 tests/test-benchmarks.py
+```

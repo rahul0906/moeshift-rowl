@@ -1711,6 +1711,7 @@ private:
         llm_graph_input_attn_kv_iswa * attn = nullptr;
         llm_graph_input_rs * recr = nullptr;
         ggml_tensor * rel_pos[2] = {};
+        ggml_tensor * rel_pos_k[2] = {};
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau = nullptr;
     };
