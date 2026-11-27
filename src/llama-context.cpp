@@ -1215,16 +1215,23 @@ void llama_context::print_moe_request_summary(int32_t prompt_n, int32_t generate
     if (!enabled) {
         return;
     }
+    moe_slots->synchronize();
     const auto c = moe_slots->counters_snapshot();
     auto & base = moe_summary;
     const int64_t kv_events = moe_kv_grow_events - base.kv_grow_events;
-    const int64_t kv_ns     = moe_kv_grow_ns     - base.kv_grow_ns;
+    const int64_t kv_us     = moe_kv_grow_us     - base.kv_grow_us;
+    const int64_t read_delta    = c.bytes         - base.bytes;
+    const int64_t decode_delta  = c.decode_bytes  - base.decode_bytes;
+    const int64_t prefill_delta = c.prefill_bytes - base.prefill_bytes;
+    const int64_t lookahead_delta = std::max<int64_t>(0, read_delta - decode_delta - prefill_delta);
     fprintf(stderr,
             "moeshift: request-summary prompt_n=%d generated_n=%d process_ms=%.1f readids_ms=%.1f "
             "install_ms=%.1f writeids_ms=%.1f miss=%lld read_mib=%.1f unique=%lld "
             "prefetch_read=%lld prefetch_published=%lld prefetch_used=%lld prefetch_wait=%lld "
-            "prefetch_wait_ms=%.1f prefetch_skipped=%lld decode_miss=%lld decode_read_mib=%.1f "
-            "prefill_miss=%lld prefill_read_mib=%.1f kv_grow_events=%lld kv_grow_ms=%.1f "
+            "prefetch_wait_ms=%.1f prefetch_skipped=%lld lookahead_read_mib=%.1f "
+            "decode_miss=%lld decode_read_mib=%.1f decode_cached_mib=%.1f "
+            "prefill_miss=%lld prefill_read_mib=%.1f prefill_cached_mib=%.1f "
+            "kv_grow_events=%lld kv_grow_ms=%.1f "
             "scratch_peak_mib=%.1f\n",
             prompt_n, generated_n,
             (c.process  - base.process)  / 1e6,
@@ -1240,26 +1247,30 @@ void llama_context::print_moe_request_summary(int32_t prompt_n, int32_t generate
             (long long) (c.prefetch_wait      - base.prefetch_wait),
             (c.prefetch_wait_ns - base.prefetch_wait_ns) / 1e6,
             (long long) (c.prefetch_skipped   - base.prefetch_skipped),
+            lookahead_delta / (1024.0 * 1024.0),
             (long long) (c.decode_miss  - base.decode_miss),
             (c.decode_bytes  - base.decode_bytes) / (1024.0 * 1024.0),
+            (c.decode_cached_bytes - base.decode_cached_bytes) / (1024.0 * 1024.0),
             (long long) (c.prefill_miss - base.prefill_miss),
             (c.prefill_bytes - base.prefill_bytes) / (1024.0 * 1024.0),
+            (c.prefill_cached_bytes - base.prefill_cached_bytes) / (1024.0 * 1024.0),
             (long long) kv_events,
-            kv_ns / 1e6,
+            kv_us / 1e3,
             moe_scratch_peak / (1024.0 * 1024.0));
     base = {
         c.process, c.readids, c.install, c.writeids, c.miss, c.bytes, c.unique,
         c.prefetch_read, c.prefetch_published, c.prefetch_used, c.prefetch_wait,
         c.prefetch_wait_ns, c.prefetch_skipped,
-        c.decode_miss, c.decode_bytes, c.prefill_miss, c.prefill_bytes,
-        moe_kv_grow_events, moe_kv_grow_ns,
+        c.decode_miss, c.decode_bytes, c.decode_cached_bytes,
+        c.prefill_miss, c.prefill_bytes, c.prefill_cached_bytes,
+        moe_kv_grow_events, moe_kv_grow_us,
     };
     moe_scratch_peak = 0;
 }
 
-void llama_context::note_kv_growth(int64_t ns) {
+void llama_context::note_kv_growth(int64_t us) {
     ++moe_kv_grow_events;
-    moe_kv_grow_ns += ns;
+    moe_kv_grow_us += us;
 }
 
 void llama_context::park_moe_expert_memory() {

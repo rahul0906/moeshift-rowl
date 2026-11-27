@@ -2285,10 +2285,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         if (relative_table) {
             GGML_ASSERT(relative_pos && kq_mask);
             const auto device = kv_buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kv_buffer)) : nullptr;
-            // Only the tiled Metal kernel reads the compact relative bias.
-            if (cparams.offload_kqv && q->ne[1] >= OP_FLASH_ATTN_EXT_MIN_TILED_Q && device &&
-                    std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "MTL") == 0 &&
-                    ggml_backend_dev_supports_op(device, cur)) {
+            // The tiled Metal kernel handles long prefill batches; the vector kernel fuses the
+            // same compact bias into its per-key mask for short tails and single-token decode.
+            // The dense matrix remains the fallback for diagnostics and other backends.
+            const bool metal_relative = device &&
+                    std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "MTL") == 0;
+            const bool vector_relative = relative_k_pos && q->ne[1] < OP_FLASH_ATTN_EXT_MIN_TILED_Q;
+            if (cparams.offload_kqv && (q->ne[1] >= OP_FLASH_ATTN_EXT_MIN_TILED_Q || vector_relative) &&
+                    metal_relative && ggml_backend_dev_supports_op(device, cur)) {
                 cur->src[GGML_METAL_FA_REL_TABLE] = relative_table;
                 cur->src[GGML_METAL_FA_REL_POS]   = relative_pos;
                 cur->src[GGML_METAL_FA_REL_KPOS]  = relative_k_pos;

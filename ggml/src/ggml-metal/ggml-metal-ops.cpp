@@ -2834,7 +2834,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const auto * relative_pos   = op->src[GGML_METAL_FA_REL_POS];
     const auto * relative_k_pos = op->src[GGML_METAL_FA_REL_KPOS];
     if (relative_table) {
-        GGML_ASSERT(has_mask && !ggml_metal_op_flash_attn_ext_use_vec(op));
+        GGML_ASSERT(has_mask);
         GGML_ASSERT(ggml_is_contiguous(relative_table) && relative_table->type == GGML_TYPE_F32 &&
                     relative_table->ne[1] == ne02 && relative_table->ne[2] == int64_t(ne01)*ne03);
         if (relative_k_pos) {
@@ -3142,6 +3142,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.m1            =*/ m1,
             /*.n_head_log2   =*/ n_head_log2,
             /*.logit_softcap =*/ logit_softcap,
+            /*.n_relative    =*/ relative_table ? int32_t(relative_table->ne[0]) : 0,
+            /*.rel_compact   =*/ relative_k_pos ? 1 : 0,
         };
 
         auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nsg, nwg);
@@ -3155,6 +3157,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src2, 3);
         ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
+        if (relative_table) {
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(relative_table), 9);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(relative_pos),  10);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(relative_k_pos ? relative_k_pos : relative_pos), 11);
+        }
 
         const size_t smem = FATTN_SMEM(nsg);
 

@@ -177,8 +177,9 @@ temporary directory. Supported variants are `args.ctx-size`,
 `args.cache-type-k`, `args.cache-type-v`, and the expert environment keys
 `LLAMA_MOE_PROTECTED_SLOTS`, `LLAMA_GPU_KEEPALIVE`, `LLAMA_MOE_IO_THREADS`,
 `LLAMA_MOE_PREFETCH_READ`, `LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`,
-`LLAMA_MOE_LOOKAHEAD_PREFETCH`, `LLAMA_MOE_PREFILL_PIPELINE` and the
-`LLAMA_MOE_REL_POS_DENSE` parity switch. For SSD expert
+`LLAMA_MOE_LOOKAHEAD_PREFETCH`, `LLAMA_MOE_PREFILL_PIPELINE`,
+`LLAMA_MOE_REL_POS_DENSE`, `LLAMA_MOE_SCHEDULER_POLICY`, `LLAMA_MOE_F_NOCACHE`,
+`LLAMA_KV_GROW` and `LLAMA_KV_GROW_STEP`. For SSD expert
 profiles the harness also adds `LLAMA_MOE_SUMMARY=1` to the temporary
 configuration so every request produces one per-request diagnostics line.
 
@@ -318,23 +319,28 @@ The local report is `moeshift-experiment-v1`, `schema_version` 1, and contains:
   end-to-end time, actual input/cached/generated counts, peak worker physical
   footprint from macOS `footprint` where available (with `ps -o rss` as a
   labelled fallback), memory pressure and swap change,
-  KV growth events, runtime expert read bytes, expert bytes per generated token,
-  cache hits/misses, exposed lookahead/prefetch wait, peak graph scratch, and the
-  effective settings. Demand-read wait is not separately exposed by the runtime.
+  KV growth events, actual expert file reads (demand, lookahead and prewarm),
+  demand-phase reads, lookahead reads, loop-cache copy bytes, expert bytes per
+  generated token (decode demand plus lookahead), cache hits/misses, exposed
+  lookahead/prefetch wait, peak graph
+  scratch, and the effective settings. Demand-read wait is not separately exposed
+  by the runtime.
 - Outcomes: `pass`, `unsupported` (including every skipped case),
   `timeout`, `memory_pressure`, `truncation`, `correctness_mismatch`,
   `interrupted`, or `failed`. Partial reports are written after every case and
   on interruption/failure, so `--resume` can continue a ladder.
 
-Runtime expert read bytes are not physical SSD traffic. The report labels them
-separately and leaves physical traffic null unless it can be attributed; the
-worker diagnostics do not expose it.
+Actual expert file reads are not physical SSD traffic. Loop-cache copies are
+reported separately and never counted as file reads. The report leaves physical
+traffic null unless it can be attributed; the worker diagnostics do not expose
+it.
 
 ### Comparing two reports
 
 `--compare A B` loads both reports, matches cases by model alias, workload,
 occupied depth and cache/checkpoint conditions, and prints absolute and percent
-deltas for speed, latency and footprint. It identifies cases only in one report,
+deltas for speed, latency and footprint. Cases sharing a workload but differing
+by name or tuning variant stay distinct. It identifies cases only in one report,
 failed cases, skipped cases and cases that cannot be compared (for example after
 a model alias change). Incomparable cases do not change the exit status; only a
 missing or invalid report does. Adding `--output-dir` also writes a

@@ -94,4 +94,32 @@ int main() {
     for (int i = 3; i < 8; ++i) {
         check(k_data[i] < -1.0e5f);
     }
+
+    // A configured growth step trades copies for a smaller transient peak. The
+    // doubling default above stays the reference behavior.
+    setenv("LLAMA_KV_GROW_STEP", "512", 1);
+    llama_kv_cache stepped(*model, hp, GGML_TYPE_F32, GGML_TYPE_F32, false, false, true,
+            8192, 1, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr);
+    check(stepped.get_size() == 2048);
+    check(stepped.ensure_capacity(2049));
+    check(stepped.get_size() == 2560);
+    check(stepped.ensure_capacity(4097));
+    check(stepped.get_size() == 4352);
+    check(stepped.ensure_capacity(8193) == false);
+    check(stepped.get_size() == 4352);
+
+    // A step that is not a power of two is a minimum increment, not an alignment.
+    setenv("LLAMA_KV_GROW_STEP", "768", 1);
+    llama_kv_cache stepped_odd(*model, hp, GGML_TYPE_F32, GGML_TYPE_F32, false, false, true,
+            8192, 1, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr);
+    check(stepped_odd.get_size() == 2048);
+    check(stepped_odd.ensure_capacity(2049));
+    check(stepped_odd.get_size() == 2816);
+    check(stepped_odd.ensure_capacity(2500));
+    check(stepped_odd.get_size() == 2816);
+    check(stepped_odd.ensure_capacity(2817));
+    check(stepped_odd.get_size() == 3584);
+    check(stepped_odd.ensure_capacity(4097));
+    check(stepped_odd.get_size() == 4352);
+    unsetenv("LLAMA_KV_GROW_STEP");
 }

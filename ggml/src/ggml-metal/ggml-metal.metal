@@ -6997,6 +6997,9 @@ constant bool FC_flash_attn_ext_vec_has_sinks [[function_constant(FC_FLASH_ATTN_
 constant bool FC_flash_attn_ext_vec_has_bias  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 2)]];
 constant bool FC_flash_attn_ext_vec_has_scap  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 3)]];
 constant bool FC_flash_attn_ext_vec_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT_VEC + 4)]];
+// The vector kernel processes one query per threadgroup, so a relative bias is a
+// per-(head, key) value: it folds into the existing per-key mask in shared memory.
+constant bool FC_flash_attn_ext_vec_has_relative [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 
 //constant float FC_flash_attn_ext_vec_scale         [[function_constant(FC_FLASH_ATTN_EXT_VEC + 10)]];
 //constant float FC_flash_attn_ext_vec_max_bias      [[function_constant(FC_FLASH_ATTN_EXT_VEC + 11)]];
@@ -7035,6 +7038,9 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * sinks,
         device const char * pad,
         device       char * dst,
+        device const float * relative_table [[buffer(9),  function_constant(FC_flash_attn_ext_vec_has_relative)]],
+        device const float * relative_pos   [[buffer(10), function_constant(FC_flash_attn_ext_vec_has_relative)]],
+        device const float * relative_k_pos [[buffer(11), function_constant(FC_flash_attn_ext_vec_has_relative)]],
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -7176,6 +7182,27 @@ kernel void kernel_flash_attn_ext_vec(
 
             if (FC_flash_attn_ext_vec_has_mask) {
                 sm[tiisg] = pm[ic + tiisg];
+
+                // Fold the relative bias into the per-key mask. Padded cells and cells the
+                // causal/sliding-window mask already excluded stay at -MAXHALF so the
+                // existing -INF block skip keeps working.
+                if (FC_flash_attn_ext_vec_has_relative) {
+                    const int key = ic0*C + tiisg;
+                    const half m = sm[tiisg];
+                    if (key < args.ne11 && m > -MAXHALF) {
+                        const int token = iq3*args.ne01 + iq1;
+                        device const float * table = relative_table + ((uint64_t) token*args.ne02 + iq2)*args.n_relative;
+                        const int last = args.n_relative - 1;
+                        int pos;
+                        if (args.rel_compact) {
+                            const int distance = int(relative_pos[token] - relative_k_pos[key]);
+                            pos = (distance < 0 || distance >= last) ? last : distance;
+                        } else {
+                            pos = ((device const int *) relative_pos)[(uint64_t) token*args.ne11 + key];
+                        }
+                        sm[tiisg] = (half) (float(m) + table[pos]);
+                    }
+                }
             }
 
             // skip -INF blocks

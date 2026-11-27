@@ -62,10 +62,14 @@ public:
         int64_t prefetch_cached;
         int64_t decode_miss;
         int64_t decode_bytes;
+        int64_t decode_cached_bytes;
         int64_t prefill_miss;
         int64_t prefill_bytes;
+        int64_t prefill_cached_bytes;
     };
     counters counters_snapshot() const;
+    /// Join in-flight demand reads so a snapshot sees their completed byte counts.
+    void synchronize();
 
     /// 一轮完整生成结束后拆掉专家缓存的 Metal 包装，丢掉宿主物理页。
     /// 下次 process() / llama_decode 会自动再包。页内容作废，必须清 LRU。

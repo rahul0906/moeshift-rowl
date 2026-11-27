@@ -8,6 +8,9 @@ was plugged in, with the usual desktop applications open. Numbers are
 warm-cache measurements: prepared expert files and the GGUFs were already read
 by macOS, so they show runtime behavior rather than cold SSD throughput.
 
+The follow-up fusion, KV-growth, retrieval, and prompt-cache measurements use the
+current tree: `a281f2b` plus the changes described in this pass.
+
 Both GGUFs stayed byte-for-byte unchanged. The Unsloth expert pack was prepared
 with `tools/moe/experts.py` and passed full `verify`; the AtomicChat model was
 loaded directly from GGUF.
@@ -35,6 +38,15 @@ python3 benchmarks/run.py --compare compact-report.json dense-report.json
 # Token IDs for exact-length fixtures come from the loaded vocabulary.
 curl -s http://127.0.0.1:8080/tokenize -H 'Content-Type: application/json' \
   -d '{"model":"inkling-2-mini","content":"fixture text"}' > fixture.tokens.json
+
+# Fusion A/B: two performance cases at the same occupancy, one with
+# variant.env.LLAMA_MOE_REL_POS_DENSE=0 and one with =1.
+python3 benchmarks/run.py --suite performance --binary ./build/bin/moeshift \
+    --profile fusion-profile.json --port 8096 --output-dir /tmp/fusion-experiments
+
+# Focused parity and growth checks.
+cmake --build build --target test-kv-grow test-metal-rel-bias -j 8
+ctest --test-dir build -R 'test-kv-grow|test-metal-rel-bias' --output-on-failure
 ```
 
 ## Unsloth UD-Q4_K_XL, streaming preset
@@ -118,25 +130,104 @@ is not a throughput win. The consistent effect is lower peak footprint; at a
 64 Ki context the removed matrix is roughly 805 MB. The change is retained for
 that memory headroom, with the dense path available for parity and fallback.
 
-## What was not measured
+## Single-token relative-bias fusion
 
-- A cold-storage (non-warm) 64 Ki prefill and the SSD read throughput it needs.
+The tiled relative-bias Metal path started at 20 query tokens; shorter batches
+and single-token decode went through the dense fallback. The vector kernel now
+reads the same compact query/KV-cell positions and folds the projected bias into
+its per-key mask. Padded and mask-excluded cells stay at `-MAXHALF`, so the
+existing `-INF` block skip is unchanged. `LLAMA_MOE_REL_POS_DENSE=1` remains the
+dense fallback for parity and non-Metal execution.
+
+Paired 8,192-token A/B on an idle machine (same profile, three repetitions per
+arm, 128 generated tokens):
+
+| Path | Prefill tok/s | Decode tok/s | Peak footprint |
+|---|---:|---:|---:|
+| Compact fusion | 198.4 | 6.51 (6.43-6.52) | 9.86 GB |
+| Dense fallback | 198.6 | 6.39 (6.26-6.67) | 10.17 GB |
+| Difference | -0.1% | +1.8% | -0.31 GB |
+
+The ~2% decode difference does not clear the 5% promotion gate, consistent with
+the earlier observation that attention dispatch is not the 8 Ki bottleneck. The
+fusion is retained for the removed dense allocation and for the cleaner decode
+graph, not as a throughput win. An earlier A/B taken while a 9.4 GB model
+download was running showed a larger apparent difference; both arms were slower
+and it is not used here.
+
+Fixed-seed completions produced byte-identical text on both paths at 7, 19, 20,
+64 and 8,192 prompt tokens, covering the vector/tiled boundary and long
+full-plus-sliding-window attention. `tests/test-metal-rel-bias` compares the
+compact and dense masks numerically on Metal for 1, 3, 19 and 20 queries; all
+four cases report exact (`max_abs=0`) parity. The dense path is retained for
+parity checks.
+
+## KV growth, scheduling and prompt cache
+
+`LLAMA_KV_GROW_STEP` supports a linear growth step in place of the default
+doubling; `tests/test-kv-grow` covers 2048 -> 2560 -> 4352 cells with a
+512-cell step, including a non-power-of-two 768-cell step, and rejects growth
+past the context limit. At 8 Ki, the default cache grew three times in 0.18 s and
+a 2,048-cell step four times in 0.4 s; peak footprint stayed at 6.35 GB in both,
+so the step has no measurable benefit at that depth and remains opt-in. The
+64 Ki retrieval run below recorded six growth events in 0.9 s through the request
+summary. The per-resize `KV grow`
+lines are logged below the worker's normal verbosity, so the benchmark now also
+reads the summary count.
+
+`LLAMA_MOE_SCHEDULER_POLICY=demand-first` is an opt-in expert-I/O policy: a
+lookahead prefetch job yields while demand reads are in flight. The default
+`balanced` policy is unchanged; the new counter appears in the prefetch report.
+`LLAMA_MOE_IO_THREADS` remains the reader-thread control.
+
+Prompt-cache reuse at 3,327 and 3,339 tokens was measured on one slot with one
+checkpoint: `cache_n=0` on both the cached continuation and the fresh evaluation.
+The cached turn took 26.9 s and the fresh turn 24.8 s, so they are equal-cost
+controls rather than a cache comparison. The server diagnostics show why: the
+only checkpoint is created at the prompt end (position 3322), while reuse needs a
+checkpoint older than the sliding-window horizon (the check is against 2302), so
+the slot is reset. Short conversation prompts have no checkpoint at all because
+the whole prompt fits one prefill batch. The conversation suite continues to
+record this explicitly.
+
+## 64 Ki retrieval and storage state
+
+A 51,137-token prose prompt with three reference codes near 5%, 50% and 95% was
+sent with retrieval enabled:
+
+| Condition | Prefill tok/s | Prefill | Decode tok/s | Codes found |
+|---|---:|---:|---:|---:|
+| Warm page cache | 135.2 | 378 s | 6.24 | 2/3 in 48 tokens* |
+| `LLAMA_MOE_F_NOCACHE=1` | 135.3 | 378 s | 4.99 | 3/3 in 64 tokens |
+
+\* The third code was cut off by the 48-token output limit after the model echoed
+all three reference lines; the 64-token run of the same prompt returned all three
+exactly.
+
+The two prefill rates are indistinguishable, and the worker reported the same
+446 GB of demand prefill reads in both. Read accounting now reports actual file
+bytes; loop-cache copies and lookahead reads are separate fields. `F_NOCACHE`
+stops new pages from being cached but
+does not evict pages that are already resident, and this environment does not
+allow the privileged `purge` that would. The 64 Ki figure therefore remains a
+warm-page-cache result; true cold-storage prefill was not measured. The lower
+decode rate in the `F_NOCACHE=1` arm is consistent with uncached expert reads but
+was not isolated.
+
+## Real-model Qwen regressions
+
+No Qwen model was run in this pass; the follow-up instruction limited work to the
+already downloaded Inkling models. The smallest published Qwen3.8-Flash-Next
+(`qwen4exp`) quant is 66.4 GB, above both the free disk and the 18 GB unified
+memory of this machine, so that regression could not have been run here anyway.
+The shared Metal/KV changes retain the focused native checks and the Inkling
+real-model runs; the fusion path itself is Inkling-specific.
+
+## What was still not measured
+
+- A genuinely cold-storage 64 Ki prefill; see above for why `F_NOCACHE` is not
+  sufficient without a privileged page-cache purge.
 - Sustained normal-use runs longer than one request, and battery operation.
-- Retrieval quality at 64 Ki: the context ladder ran with retrieval disabled
-  for this pass.
-- Prompt-cache reuse: Inkling's hybrid recurrent state makes the server force a
-  full prompt re-processing (`cache_n = 0`), so the cached and fresh conversation
-  turns cost the same. The conversation suite records this rather than treating
-  the two as a speed comparison.
-- Qwen4Exp and Qwen3.6 regression runs for the shared Metal/KV changes; only
-  the focused native checks and the Inkling real-model runs were executed here.
-- KV growth events: with the Q8_0 value cache layout this build allocates the
-  cache eagerly, so the growth-boundary case observed no resize.
-- A single-token vector-kernel relative-bias fusion. Decode stayed near
-  4.7–4.8 tok/s at 8 Ki, so this pass did not show attention-dispatch dominance;
-  the compact positions still avoid the host matrix and the dense bias fallback
-  remains for one-token decode.
-- A smaller KV growth step or a scheduler-policy change. Neither had a measured
-  first failure to justify it. `LLAMA_MOE_IO_THREADS` is exposed and validated
-  so the reader-thread sweep can be run without a rebuild, but a cold-cache
-  sweep was not completed.
+- A cold-cache reader-thread sweep (`LLAMA_MOE_IO_THREADS` 2/4/6/8).
+- A Qwen3.6 real-model regression; only the focused native checks and the
+  Inkling real-model runs were executed for the shared paths.

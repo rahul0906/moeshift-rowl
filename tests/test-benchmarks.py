@@ -186,6 +186,8 @@ def fake_server():
             fake_diagnostics()
 
     def fake_diagnostics():
+        lookup = experiment.get('lookahead_mib', 0.0) if experiment else 0.0
+        read_mib = 6.0 + float(lookup)
         print('[moeshift] KV grow [rung]: full-estimate=64.00 MiB allocated=32.00 MiB '
               'cells=128/256 (KV backend buffers, not process RSS)', file=sys.stderr, flush=True)
         print('[moeshift] decode #32 tok=1 used=8 layers=24 unique/l=4 miss=2 hit=6 '
@@ -199,11 +201,13 @@ def fake_server():
         print('[moeshift] total[final]: miss=3 bytes=6.0 MiB pread=12ms',
               file=sys.stderr, flush=True)
         print('moeshift: request-summary prompt_n=8 generated_n=4 process_ms=1.0 '
-              'readids_ms=0.1 install_ms=0.5 writeids_ms=0.1 miss=3 read_mib=6.0 unique=32 '
+              'readids_ms=0.1 install_ms=0.5 writeids_ms=0.1 miss=3 read_mib=%.1f unique=32 '
               'prefetch_read=2 prefetch_published=2 prefetch_used=1 prefetch_wait=1 '
-              'prefetch_wait_ms=2.5 prefetch_skipped=0 decode_miss=2 decode_read_mib=4.0 '
-              'prefill_miss=1 prefill_read_mib=2.0 kv_grow_events=1 kv_grow_ms=3.0 '
-              'scratch_peak_mib=12.0', file=sys.stderr, flush=True)
+              'prefetch_wait_ms=2.5 prefetch_skipped=0 lookahead_read_mib=%.1f '
+              'decode_miss=2 decode_read_mib=4.0 '
+              'decode_cached_mib=1.0 prefill_miss=1 prefill_read_mib=2.0 '
+              'prefill_cached_mib=0.5 kv_grow_events=1 kv_grow_ms=3.0 '
+              'scratch_peak_mib=12.0' % (read_mib, float(lookup)), file=sys.stderr, flush=True)
 
     def stop(*_):
         event({'stopped': os.getpid()})
@@ -468,6 +472,10 @@ class ExperimentTest(unittest.TestCase):
         self.assertGreater(diagnostics['expert_bytes_per_generated_token'], 0)
         self.assertGreaterEqual(len(diagnostics['kv_growth_events']), 1)
         self.assertEqual(diagnostics['kv_growth_events'][0]['allocated_mib'], 32.0)
+        self.assertEqual(diagnostics['kv_growth_count'], 1)
+        self.assertEqual(diagnostics['kv_growth_ms'], 3.0)
+        self.assertEqual(diagnostics['cached_copy_bytes'], int(1.5 * 1024 * 1024))
+        self.assertEqual(diagnostics['lookahead_read_bytes'], 0)
         self.assertAlmostEqual(diagnostics['demand_read_wait_ms'], 2.5)
         self.assertEqual(diagnostics['io_stats_source'], 'request-summary (per request)')
         self.assertEqual(diagnostics['scratch_peak_bytes'], 12 * 1024 * 1024)
@@ -567,7 +575,7 @@ class ExperimentTest(unittest.TestCase):
         self.assertEqual(outcomes['context/1024/retrieval'], 'correctness_mismatch')
 
     def test_conversation_cache_and_fresh_variants(self):
-        self.write_config({'reply': 'OK', 'cache_after_first': True})
+        self.write_config({'reply': 'OK', 'cache_after_first': True, 'lookahead_mib': 0.5})
         self.write_profile(
             {'conversation': {'turns': ['first change', 'second change'],
                               'max_tokens': 4, 'checkpoints': [1]}})
@@ -584,6 +592,9 @@ class ExperimentTest(unittest.TestCase):
         self.assertEqual(cached['measurements']['cache_n'], 5)
         self.assertEqual(fresh['measurements']['cache_n'], 0)
         self.assertGreater(fresh['measurements']['prompt_n'], 0)
+        predicted = cached['measurements']['predicted_n']
+        self.assertAlmostEqual(cached['io']['expert_bytes_per_generated_token'],
+                               (4.0 + 0.5) * 1024 * 1024 / predicted)
 
     def test_sse_parser_handles_split_chunks_and_done(self):
         spec = importlib.util.spec_from_file_location('benchmark_runner_sse', RUNNER)
@@ -602,6 +613,30 @@ class ExperimentTest(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             module.SSEParser().feed(b'data: not-json\n\n')
         self.assertNotIn('not-json', str(caught.exception))
+
+    def test_diagnostics_separate_actual_reads_from_cached_copies(self):
+        spec = importlib.util.spec_from_file_location('benchmark_runner_io', RUNNER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        line = ('moeshift: request-summary prompt_n=16 generated_n=2 process_ms=1.0 '
+                'readids_ms=0.0 install_ms=0.0 writeids_ms=0.0 miss=3 read_mib=10.0 '
+                'unique=8 prefetch_read=2 prefetch_published=2 prefetch_used=1 '
+                'prefetch_wait=0 prefetch_wait_ms=0.0 prefetch_skipped=0 decode_miss=2 '
+                'decode_read_mib=4.0 decode_cached_mib=1.0 prefill_miss=1 '
+                'prefill_read_mib=3.0 prefill_cached_mib=0.5 kv_grow_events=0 '
+                'kv_grow_ms=0.0 scratch_peak_mib=1.0')
+        diagnostics = module.parse_diagnostics(line, predicted_n=2)
+        self.assertEqual(diagnostics['runtime_read_bytes'], 10 * 1024 * 1024)
+        self.assertEqual(diagnostics['decode_read_bytes'], 4 * 1024 * 1024)
+        self.assertEqual(diagnostics['prefill_read_bytes'], 3 * 1024 * 1024)
+        self.assertEqual(diagnostics['lookahead_read_bytes'], 3 * 1024 * 1024)
+        self.assertEqual(diagnostics['cached_copy_bytes'], int(1.5 * 1024 * 1024))
+        self.assertEqual(diagnostics['expert_bytes_per_generated_token'], 7 * 1024 * 1024 / 2)
+        self.assertEqual(module.decode_expert_bytes_per_token(diagnostics, 2),
+                         7 * 1024 * 1024 / 2)
+        self.assertEqual(module.decode_expert_bytes_per_token(
+            {'decode_read_bytes': 4 * 1024 * 1024, 'lookahead_read_bytes': 3 * 1024 * 1024,
+             'expert_bytes_per_generated_token': None}, 2), 7 * 1024 * 1024 / 2)
 
     def test_interrupt_writes_interrupted_partial_report(self):
         self.write_config({'reply': 'OK', 'mode': 'slow'})
@@ -727,6 +762,94 @@ class ExperimentTest(unittest.TestCase):
                                  str(path_b)], capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('incomparable=1', result.stdout)
+
+    def test_compare_keeps_same_workload_variants(self):
+        workload = {'kind': 'completion', 'occupancy': 1024, 'cache_prompt': False}
+        a_cases = [
+            self.make_case('performance/a/compact', workload,
+                           measurements={'decode_tokens_per_second': 50.0}),
+            self.make_case('performance/a/dense', workload,
+                           measurements={'decode_tokens_per_second': 40.0}),
+        ]
+        b_cases = [
+            self.make_case('performance/a/dense', workload,
+                           measurements={'decode_tokens_per_second': 45.0}),
+            self.make_case('performance/a/compact', workload,
+                           measurements={'decode_tokens_per_second': 60.0}),
+        ]
+        path_a = self.directory / 'a.json'
+        path_b = self.directory / 'b.json'
+        path_a.write_text(json.dumps(self.make_report('fake', a_cases)))
+        path_b.write_text(json.dumps(self.make_report('fake', b_cases)))
+        result = subprocess.run([sys.executable, str(RUNNER), '--compare', str(path_a),
+                                 str(path_b), '--output-dir', str(self.output_dir)],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('matched=2', result.stdout)
+        comparison = json.loads(sorted(self.output_dir.glob('comparison-*.json'))[-1].read_text())
+        names = {entry['case'] for entry in comparison['cases']}
+        self.assertEqual(names, {'performance/a/compact', 'performance/a/dense'})
+
+    def test_binary_default_is_resolved_from_path_end_to_end(self):
+        self.write_config({'reply': 'READY'})
+        self.write_profile({'smoke': {'max_tokens': 4, 'recovery_timeout': 3}})
+        bindir = self.directory / 'bin'
+        bindir.mkdir()
+        executable = bindir / 'moeshift'
+        executable.write_bytes(self.binary.read_bytes())
+        executable.chmod(0o755)
+        command = [sys.executable, str(RUNNER), '--suite', 'smoke',
+                   '--profile', str(self.profile), '--port', str(self.port),
+                   '--output-dir', str(self.output_dir), '--binary', 'moeshift']
+        previous = os.environ.get('PATH', '')
+        os.environ['PATH'] = str(bindir) + os.pathsep + previous
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=40)
+        finally:
+            os.environ['PATH'] = previous
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.latest_report()['complete'])
+
+    def test_compare_shared_case_when_variant_counts_differ(self):
+        workload = {'kind': 'completion', 'occupancy': 1024, 'cache_prompt': False}
+        path_a = self.directory / 'a.json'
+        path_b = self.directory / 'b.json'
+        path_a.write_text(json.dumps(self.make_report('fake', [
+            self.make_case('performance/a/compact', workload,
+                           measurements={'decode_tokens_per_second': 50.0}),
+            self.make_case('performance/a/dense', workload,
+                           measurements={'decode_tokens_per_second': 40.0}),
+        ])))
+        path_b.write_text(json.dumps(self.make_report('fake', [
+            self.make_case('performance/a/compact', workload,
+                           measurements={'decode_tokens_per_second': 60.0}),
+        ])))
+        result = subprocess.run([sys.executable, str(RUNNER), '--compare', str(path_a),
+                                 str(path_b), '--output-dir', str(self.output_dir)],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('matched=1', result.stdout)
+        self.assertIn('only_in_a=1', result.stdout)
+        comparison = json.loads(sorted(self.output_dir.glob('comparison-*.json'))[-1].read_text())
+        statuses = {entry['case']: entry['status'] for entry in comparison['cases']}
+        self.assertEqual(statuses, {'performance/a/compact': 'matched',
+                                    'performance/a/dense': 'only_in_a'})
+
+    def test_binary_is_resolved_from_path(self):
+        spec = importlib.util.spec_from_file_location('benchmark_runner_path', RUNNER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        executable = self.directory / 'moeshift'
+        executable.write_text('#!/bin/sh\nexit 0\n')
+        executable.chmod(0o755)
+        previous = os.environ.get('PATH', '')
+        os.environ['PATH'] = str(self.directory) + os.pathsep + previous
+        try:
+            self.assertEqual(module.resolve_executable('moeshift'), executable.resolve())
+        finally:
+            os.environ['PATH'] = previous
+        with self.assertRaises(ValueError):
+            module.resolve_executable('definitely-not-a-moeshift-binary')
 
     def test_compare_rejects_unusable_reports(self):
         missing = self.directory / 'missing.json'

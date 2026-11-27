@@ -276,14 +276,23 @@ Expert offloading addresses only one part of the process's memory requirements.
 
 For supported cache layouts, context buffers start below maximum configured
 capacity and grow when occupied cells require it. Growth is aligned and uses
-geometric capacity increases bounded by the configured context limit. Existing
-contents are copied into replacement buffers before live tensors are switched.
+geometric capacity increases bounded by the configured context limit by default;
+a configured linear step bounds the transient old-plus-new allocation at the
+cost of more copies. Existing contents are copied into replacement buffers before
+live tensors are switched.
 The execution graph's memory bindings are invalidated when growth requires it.
 Growth can temporarily require both old and replacement allocations.
 
 The sparse-attention indexer stores keys without allocating an unused value
 cache. Its token positions follow the attention cache's slot layout. Key-only
 storage remains key-only through buffer growth and state handling.
+
+Inkling's relative-position attention uses a projected bias table. Compact query
+and KV-cell positions are read by the tiled Metal Flash Attention kernel for the
+main prefill batch and by the vector kernel for short batches and single-token
+decode, so neither path materializes the host `[n_kv, n_tokens]` distance
+matrix. The dense matrix remains the fallback for parity checks and non-Metal
+execution.
 
 Configured capacity, allocated tensor bytes, reserved virtual addresses and
 physical process footprint are different quantities. In particular, releasing
@@ -336,8 +345,12 @@ default and can be enabled through the JSON configuration. Set
 finished request: expert management time, demand reads, prefetch reads,
 publication and use, exposed lookahead wait, KV growth events and peak graph
 scratch. The line is a per-request delta; restarting the worker resets it.
-Logical cache hits, read bytes, allocated memory and physical footprint answer
-different operational questions and should be interpreted separately.
+`LLAMA_MOE_SCHEDULER_POLICY=demand-first` makes lookahead prefetch yield while a
+demand read is active; the prefetch report then includes the yield count.
+Logical cache hits, actual file reads, loop-cache copies, allocated memory and
+physical footprint answer different operational questions and should be
+interpreted separately. The request summary keeps demand reads, lookahead reads
+and cached copies distinct.
 
 Performance depends on prompt length, cache state, SSD throughput, available
 memory and GPU behavior. The repository README presents measured benchmarks;

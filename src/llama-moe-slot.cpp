@@ -108,6 +108,30 @@ static bool park_window_enabled() {
     return e[0] != '0';
 }
 
+// Expert-I/O scheduling policy for decode:
+//   balanced    - prefetch and demand reads share the reader threads (default).
+//   demand-first - a lookahead prefetch job yields while any demand read is in flight.
+// The default keeps the measured behavior; the policy exists for cold-cache sweeps
+// where demand and prefetch compete for the same storage.
+enum class moe_scheduler_policy { balanced, demand_first };
+
+static moe_scheduler_policy moe_scheduler_policy_mode() {
+    static const moe_scheduler_policy mode = [] {
+        const char * value = std::getenv("LLAMA_MOE_SCHEDULER_POLICY");
+        if (!value || !*value || std::strcmp(value, "balanced") == 0) {
+            return moe_scheduler_policy::balanced;
+        }
+        if (std::strcmp(value, "demand-first") == 0) {
+            return moe_scheduler_policy::demand_first;
+        }
+        moe_log("scheduler-policy: unknown value '%s', using balanced", value);
+        return moe_scheduler_policy::balanced;
+    }();
+    return mode;
+}
+
+static std::atomic<int> moe_demand_reads{0};
+
 using metal_buf_fn = bool (*)(ggml_backend_buffer_t);
 
 static metal_buf_fn lookup_metal_buf_fn(ggml_backend_buffer_t buf, const char * name) {
@@ -177,6 +201,7 @@ struct lookahead_expert_prefetch {
     std::atomic<uint64_t> n_armed{0};
     // 诊断：预读到底有没有在工作。见 arm()/take()。
     std::atomic<uint64_t> n_arm_skipped{0};   // 因上一个 job 未完成而放弃的次数
+    std::atomic<uint64_t> n_demand_yield{0};  // demand-first 策略下因需求读在途而让路的次数
     std::atomic<uint64_t> n_waits{0};         // take() 里真的阻塞等待的次数
     std::atomic<int64_t>  n_wait_ns{0};       // 阻塞等待的总时长
     std::atomic<uint64_t> n_pred_read{0};     // worker 实际读进去的专家数
@@ -303,10 +328,11 @@ struct lookahead_expert_prefetch {
         const uint64_t armed = n_armed.load(std::memory_order_relaxed);
         const uint64_t hits = n_hits.load(std::memory_order_relaxed);
         const uint64_t preds = armed * (uint64_t) depth;
-        moe_log("lookahead-prefetch: armed=%llu hits=%llu (%.1f%% of predictions)",
+        moe_log("lookahead-prefetch: armed=%llu hits=%llu (%.1f%% of predictions) demand-yield=%llu",
             (unsigned long long) armed,
             (unsigned long long) hits,
-            preds ? 100.0 * (double) hits / (double) preds : 0.0);
+            preds ? 100.0 * (double) hits / (double) preds : 0.0,
+            (unsigned long long) n_demand_yield.load(std::memory_order_relaxed));
     }
 
     void reset() {
@@ -377,6 +403,15 @@ struct lookahead_expert_prefetch {
             return;
         }
 
+        // Demand-first: do not add prefetch traffic while a demand install is running.
+        // The prefetch is speculative; a late demand read sits on the critical path.
+        if (moe_scheduler_policy_mode() == moe_scheduler_policy::demand_first &&
+                moe_demand_reads.load(std::memory_order_acquire) > 0) {
+            n_demand_yield.fetch_add(1, std::memory_order_relaxed);
+            n_arm_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
         std::lock_guard<std::mutex> lk(mtx);
         if (job_pending || job_running) {
             // 上一次预读还没跑完 -> 这次直接放弃。读比算慢时这里会大量命中，
@@ -439,6 +474,12 @@ struct lookahead_expert_prefetch {
                     }
                     if (ex[k] < 0) {
                         continue;
+                    }
+                    // Demand-first: stop a speculative job as soon as a demand read starts.
+                    if (moe_scheduler_policy_mode() == moe_scheduler_policy::demand_first &&
+                            moe_demand_reads.load(std::memory_order_acquire) > 0) {
+                        n_demand_yield.fetch_add(1, std::memory_order_relaxed);
+                        break;
                     }
                     try {
                         // 窗口模式传 -1：让 impl 按目标层的窗口 LRU 挑 slot。
@@ -548,10 +589,12 @@ struct llama_moe_slot_runtime::impl {
         int n = 0;
         int n_th = 0;
         bool pack = false;
+        bool async = false;
         int64_t wall_ns = 0;
         int64_t pread_sum_ns = 0;
         int64_t pread_max_ns = 0;
-        size_t bytes = 0;
+        size_t bytes = 0;        // actual file bytes read by the demand path
+        size_t cached_bytes = 0; // experts copied from another loop visit, no file read
     };
 
     // 「合并相邻专家读」可行性统计。见 accumulate_runs() 的注释。
@@ -587,7 +630,8 @@ struct llama_moe_slot_runtime::impl {
 
     struct phase_stats {
         std::atomic<uint64_t> miss{0};
-        std::atomic<uint64_t> bytes{0};
+        std::atomic<uint64_t> bytes{0};        // actual file bytes
+        std::atomic<uint64_t> cached_bytes{0}; // loop-cache copies
     };
 
     /// 每层「下一步预测会用到的专家」列表，由上一层 arm() 写入、本层 process() 消费。
@@ -643,7 +687,8 @@ void join_demand() {
 
 install_timing start_demand(
     layer_state & state,
-    const std::vector<pending_install> & pending
+    const std::vector<pending_install> & pending,
+    bool decode_phase
 ) {
 
 #ifndef GGML_USE_METAL
@@ -675,8 +720,8 @@ install_timing start_demand(
 
     install_timing queued;
     queued.n = (int) pending.size();
-    queued.bytes = pending.size() * state.pack_bytes;
     queued.pack = true;
+    queued.async = true;   // the worker thread accounts actual bytes when it completes
     queued.n_th = std::max(
         1, std::min(moe_ssd_io_threads(), queued.n)
     );
@@ -684,35 +729,51 @@ install_timing start_demand(
     if (!state.loop_peers.empty()) {
         state.demand_ready.store(false, std::memory_order_relaxed);
     }
-    demand_thread = std::thread([
-        this, &state, pending, epoch, demand_ticket,
-        next_layer = demand_next_layer,
-        next = std::move(demand_next)
-    ] {
-        try {
-            const auto timing =
-                install_pending(state, pending, true);
+    moe_demand_reads.fetch_add(1, std::memory_order_release);
+    try {
+        demand_thread = std::thread([
+            this, &state, pending, epoch, demand_ticket, decode_phase,
+            next_layer = demand_next_layer,
+            next = std::move(demand_next)
+        ] {
+            try {
+                const auto timing =
+                    install_pending(state, pending, true);
 
-            install_ns.fetch_add(
-                timing.wall_ns,
-                std::memory_order_relaxed
-            );
+                install_ns.fetch_add(
+                    timing.wall_ns,
+                    std::memory_order_relaxed
+                );
+                if (decode_phase) {
+                    decode_stats.miss.fetch_add(timing.n, std::memory_order_relaxed);
+                    decode_stats.bytes.fetch_add(timing.bytes, std::memory_order_relaxed);
+                    decode_stats.cached_bytes.fetch_add(timing.cached_bytes, std::memory_order_relaxed);
+                } else {
+                    prefill_stats.miss.fetch_add(timing.n, std::memory_order_relaxed);
+                    prefill_stats.bytes.fetch_add(timing.bytes, std::memory_order_relaxed);
+                    prefill_stats.cached_bytes.fetch_add(timing.cached_bytes, std::memory_order_relaxed);
+                }
 
-            if (!state.loop_peers.empty()) {
-                state.demand_ready.store(true, std::memory_order_release);
+                if (!state.loop_peers.empty()) {
+                    state.demand_ready.store(true, std::memory_order_release);
+                }
+                les_io_signal(demand_ticket, epoch);
+                moe_demand_reads.fetch_sub(1, std::memory_order_release);
+
+                if (!next.empty())
+                    lookahead.arm(next_layer, next);
+
+            } catch (const std::exception & e) {
+                GGML_ABORT(
+                    "demand expert read failed: %s",
+                    e.what()
+                );
             }
-            les_io_signal(demand_ticket, epoch);
-
-            if (!next.empty())
-                lookahead.arm(next_layer, next);
-
-        } catch (const std::exception & e) {
-            GGML_ABORT(
-                "demand expert read failed: %s",
-                e.what()
-            );
-        }
-    });
+        });
+    } catch (...) {
+        moe_demand_reads.fetch_sub(1, std::memory_order_release);
+        throw;
+    }
 
     return queued;
 #endif
@@ -809,10 +870,18 @@ install_timing start_demand(
                 if (slot < 0) {
                     install_prefetch_into_window(layer, expert);
                 } else {
-                    read_expert_directv(layers[(size_t) layer], expert, slot);
+                    size_t cached_bytes = 0;
+                    read_expert_directv(layers[(size_t) layer], expert, slot, false,
+                            nullptr, &cached_bytes);
+                    // Lookahead file bytes are reported separately from demand; a cached
+                    // copy is not file I/O, so only its copy count is attributed here.
+                    decode_stats.cached_bytes.fetch_add(cached_bytes, std::memory_order_relaxed);
                 }
             });
         resolve_decode_window();
+        if (moe_scheduler_policy_mode() != moe_scheduler_policy::balanced) {
+            moe_log("scheduler-policy: demand-first (prefetch yields while demand reads are active)");
+        }
         if (std::getenv("LLAMA_MOE_MATMUL_SPLIT")) {
             throw std::runtime_error("LLAMA_MOE_MATMUL_SPLIT was removed; use the Metal resident/missing pipeline");
         }
@@ -1073,7 +1142,9 @@ install_timing start_demand(
         }
 
         // 锁外读盘：这一步不再阻塞主线程。
-        read_expert_directv(st, expert, slot, true);
+        size_t cached_bytes = 0;
+        read_expert_directv(st, expert, slot, true, nullptr, &cached_bytes);
+        decode_stats.cached_bytes.fetch_add(cached_bytes, std::memory_order_relaxed);
 
         std::lock_guard<std::mutex> lock(st.mutex);
         publish_slot_in_window(st, expert, slot);
@@ -1151,9 +1222,12 @@ install_timing start_demand(
                 }
                 auto & st = layers[(size_t) q[i].layer];
                 try {
-                    read_expert_directv(st, q[i].expert, q[i].slot, true);
+                    size_t file_bytes = 0, cached_bytes = 0;
+                    read_expert_directv(st, q[i].expert, q[i].slot, true, &file_bytes, &cached_bytes);
+                    prefill_stats.bytes.fetch_add(file_bytes, std::memory_order_relaxed);
+                    prefill_stats.cached_bytes.fetch_add(cached_bytes, std::memory_order_relaxed);
                     n_read.fetch_add(1, std::memory_order_relaxed);
-                    n_bytes.fetch_add((int64_t) st.pack_bytes, std::memory_order_relaxed);
+                    n_bytes.fetch_add((int64_t) file_bytes, std::memory_order_relaxed);
                 } catch (...) {
                     q[i].slot = -1;
                 }
@@ -1569,7 +1643,8 @@ install_timing start_demand(
         }
     }
 
-    bool copy_from_loop_cache(const layer_state & state, const pending_install & item) {
+    bool copy_from_loop_cache(const layer_state & state, const pending_install & item, size_t & bytes_out) {
+        bytes_out = 0;
         for (int32_t il : state.loop_peers) {
             auto & peer = layers[il];
             std::unique_lock<std::mutex> lock(peer.mutex, std::try_to_lock);
@@ -1591,6 +1666,7 @@ install_timing start_demand(
                 bytes += n;
             }
             loop_cached_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            bytes_out = bytes;
             return true;
         }
         return false;
@@ -1598,7 +1674,10 @@ install_timing start_demand(
 
     // Reads contiguous packed experts with one preadv, writing each family directly into its slot.
     int64_t read_experts_directv(const layer_state & state, const pending_install * items, int count,
-                                 bool window_mode) {
+                                 bool window_mode, size_t * file_bytes = nullptr,
+                                 size_t * cached_bytes = nullptr) {
+        if (file_bytes) *file_bytes = 0;
+        if (cached_bytes) *cached_bytes = 0;
         // 诊断：LLAMA_MOE_SKIP_READ=1 时走完所有记账但不真读盘。
         //
         // 目的是把「CPU 段 + 每层往返」的成本和「真读盘」的成本分开：
@@ -1618,7 +1697,9 @@ install_timing start_demand(
             if (s && *s && *s != '0') return 2;
             return 0;
         }();
-        if (mode == 0 && window_mode && count == 1 && copy_from_loop_cache(state, items[0])) {
+        size_t cached = 0;
+        if (mode == 0 && window_mode && count == 1 && copy_from_loop_cache(state, items[0], cached)) {
+            if (cached_bytes) *cached_bytes = cached;
             return 0;
         }
 
@@ -1683,12 +1764,14 @@ install_timing start_demand(
         stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
         stats.n_bytes.fetch_add(nbytes, std::memory_order_relaxed);
         stats.n_miss.fetch_add(count, std::memory_order_relaxed);
+        if (file_bytes) *file_bytes = nbytes;
         return dt;
     }
 
-    int64_t read_expert_directv(const layer_state & state, int32_t expert, int32_t slot, bool window_mode = false) {
+    int64_t read_expert_directv(const layer_state & state, int32_t expert, int32_t slot, bool window_mode = false,
+                                size_t * file_bytes = nullptr, size_t * cached_bytes = nullptr) {
         const pending_install item{expert, slot};
-        return read_experts_directv(state, &item, 1, window_mode);
+        return read_experts_directv(state, &item, 1, window_mode, file_bytes, cached_bytes);
     }
 
     static const uint8_t * host_data(const ggml_tensor * tensor) {
@@ -1950,6 +2033,7 @@ install_timing start_demand(
             total.pread_sum_ns += t.pread_sum_ns;
             total.pread_max_ns = std::max(total.pread_max_ns, t.pread_max_ns);
             total.bytes += t.bytes;
+            total.cached_bytes += t.cached_bytes;
         }
         return total;
     }
@@ -1964,7 +2048,6 @@ install_timing start_demand(
 
         t.n = n;
         t.pack = true;
-        t.bytes = (size_t) n * state.pack_bytes;
         std::vector<std::pair<int, int>> spans;
 #if defined(__APPLE__) && TARGET_OS_OSX
         if (!window_mode && model.arch == LLM_ARCH_INKLING2_LOOP && n > 1) {
@@ -1995,10 +2078,13 @@ install_timing start_demand(
         const int n_reads = spans.empty() ? n : (int) spans.size();
         std::vector<std::string> errs((size_t) n_reads);
         std::vector<int64_t> dts((size_t) n_reads, 0);
+        std::vector<size_t> file_bytes((size_t) n_reads, 0);
+        std::vector<size_t> cached_bytes((size_t) n_reads, 0);
         auto read_one = [&](int i) {
             try {
                 const auto span = spans.empty() ? std::make_pair(i, 1) : spans[i];
-                dts[i] = read_experts_directv(state, &pending[span.first], span.second, window_mode);
+                dts[i] = read_experts_directv(state, &pending[span.first], span.second, window_mode,
+                        &file_bytes[(size_t) i], &cached_bytes[(size_t) i]);
             } catch (const std::exception & e) {
                 errs[(size_t) i] = e.what();
             }
@@ -2043,6 +2129,8 @@ install_timing start_demand(
             }
             t.pread_sum_ns += dts[(size_t) i];
             t.pread_max_ns = std::max(t.pread_max_ns, dts[(size_t) i]);
+            t.bytes += file_bytes[(size_t) i];
+            t.cached_bytes += cached_bytes[(size_t) i];
         }
         return t;
     }
@@ -2643,9 +2731,15 @@ llama_moe_slot_runtime::counters llama_moe_slot_runtime::counters_snapshot() con
     c.prefetch_cached        = (int64_t) pimpl->lookahead.n_pred_cached.load(std::memory_order_relaxed);
     c.decode_miss            = (int64_t) pimpl->decode_stats.miss.load(std::memory_order_relaxed);
     c.decode_bytes           = (int64_t) pimpl->decode_stats.bytes.load(std::memory_order_relaxed);
+    c.decode_cached_bytes    = (int64_t) pimpl->decode_stats.cached_bytes.load(std::memory_order_relaxed);
     c.prefill_miss           = (int64_t) pimpl->prefill_stats.miss.load(std::memory_order_relaxed);
     c.prefill_bytes          = (int64_t) pimpl->prefill_stats.bytes.load(std::memory_order_relaxed);
+    c.prefill_cached_bytes   = (int64_t) pimpl->prefill_stats.cached_bytes.load(std::memory_order_relaxed);
     return c;
+}
+
+void llama_moe_slot_runtime::synchronize() {
+    pimpl->join_demand();
 }
 
 void llama_moe_slot_runtime::set_lookahead_prefetch_depth(int depth) {
@@ -3016,7 +3110,7 @@ void llama_moe_slot_runtime::process(
     const bool read_pack = pipelined_prefill && (dense_prefill || pimpl->prefill_layer == layer);
     const llama_moe_slot_runtime::impl::install_timing timing =
         (window_mode && !pending.empty())
-        ? pimpl->start_demand(state, pending)
+        ? pimpl->start_demand(state, pending, expert_ids->ne[1] <= 1)
         : read_pack
             ? pimpl->install_prefill_pipeline(layer, pending, dense_prefill)
             : pimpl->install_pending(state, pending, window_mode);
@@ -3054,12 +3148,11 @@ void llama_moe_slot_runtime::process(
     const int n_used = (int) expert_ids->ne[0];
     const int n_miss = (int) pending.size();
     const int n_hit = n_unique - n_miss;
-    if (n_tokens <= 1) {
-        pimpl->decode_stats.miss.fetch_add(n_miss, std::memory_order_relaxed);
-        pimpl->decode_stats.bytes.fetch_add(timing.bytes, std::memory_order_relaxed);
-    } else {
-        pimpl->prefill_stats.miss.fetch_add(n_miss, std::memory_order_relaxed);
-        pimpl->prefill_stats.bytes.fetch_add(timing.bytes, std::memory_order_relaxed);
+    if (!timing.async) {
+        auto & phase = n_tokens <= 1 ? pimpl->decode_stats : pimpl->prefill_stats;
+        phase.miss.fetch_add(n_miss, std::memory_order_relaxed);
+        phase.bytes.fetch_add(timing.bytes, std::memory_order_relaxed);
+        phase.cached_bytes.fetch_add(timing.cached_bytes, std::memory_order_relaxed);
     }
 
     if (layer == 0) {

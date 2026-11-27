@@ -9,10 +9,38 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
+
+// Optional linear growth step for LLAMA_KV_GROW=1 caches. The default (0) keeps the
+// historical doubling, which is the fewest copies but briefly holds ~2x the KV bytes.
+// A positive value grows by at least that many cells, with the capacity rounded to
+// the cache padding. This bounds the transient peak at the cost of more copies and
+// graph rebuilds. Set it only when a measured context failure is caused by the
+// growth peak; see docs/inkling-2-mini-performance-plan.md.
+static uint32_t round_up_to(uint32_t value, uint32_t align) {
+    return align <= 1 ? value : (value + align - 1) / align * align;
+}
+
+static uint32_t kv_grow_step() {
+    const char * value = std::getenv("LLAMA_KV_GROW_STEP");
+    if (!value || !*value) {
+        return 0;
+    }
+    // 0 keeps the default doubling and is valid when a profile spells it out.
+    char * end = nullptr;
+    const long step = std::strtol(value, &end, 10);
+    if (*end || step < 0 || step > (1 << 20)) {
+        LLAMA_LOG_WARN("KV grow: ignoring LLAMA_KV_GROW_STEP=%s (expected 0..%d)\n", value, 1 << 20);
+        return 0;
+    }
+    // The step is a minimum increment, not an alignment. The resulting capacity
+    // is aligned to the cache padding below.
+    return uint32_t(step);
+}
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -104,9 +132,13 @@ llama_kv_cache::llama_kv_cache(
     const bool requested = grow && std::strcmp(grow, "1") == 0;
     // shortcut: single-stream non-transposed caches only, extend after runtime equivalence tests.
     grow_enabled = requested && n_stream == 1 && !v_trans && !hparams.no_alloc;
-    allocated_cells = grow_enabled ? std::min(kv_size, uint32_t(GGML_PAD(2048u, std::max(n_pad, 256u)))) : kv_size;
-    if (requested && !grow_enabled) {
-        LLAMA_LOG_WARN("KV grow: unsupported layout, retaining eager allocation\n");
+    allocated_cells = grow_enabled
+        ? std::min(kv_size, round_up_to(2048u, std::max(n_pad, 256u)))
+        : kv_size;
+    if (requested) {
+        LLAMA_LOG_INFO("KV grow: %s (v_trans=%d streams=%u step=%u)\n",
+                grow_enabled ? "on" : "unsupported layout, retaining eager allocation",
+                int(v_trans), n_stream, kv_grow_step());
     }
 
     const uint32_t n_layer_kv = hparams.n_layer_kv();
@@ -1123,8 +1155,12 @@ bool llama_kv_cache::ensure_capacity(uint32_t needed) {
     if (needed > limit) {
         return false;
     }
-    needed = std::min(limit, uint32_t(GGML_PAD(needed, std::max(n_pad, 256u))));
-    const uint32_t capacity = std::min<uint64_t>(limit, std::max<uint64_t>(needed, uint64_t(allocated_cells)*2));
+    const uint32_t align = std::max(n_pad, 256u);
+    needed = std::min(limit, round_up_to(needed, align));
+    const uint32_t step  = kv_grow_step();
+    const uint64_t target = step ? uint64_t(allocated_cells) + step : uint64_t(allocated_cells)*2;
+    const uint32_t capacity = std::min<uint64_t>(limit,
+            round_up_to(uint32_t(std::max<uint64_t>(needed, target)), align));
     if (grow_context) {
         grow_context->invalidate_memory_graph();
     }

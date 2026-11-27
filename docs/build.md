@@ -37,8 +37,8 @@ Keep the original shards alongside the generated files.
 ```sh
 cmake --build build --target test-les-protected-cache test-les-active-ranges \
   test-metal-moe-phases test-indexer-keys test-kv-grow test-kv-state-compat \
-  test-metal-hc-fusion test-ssd-rows -j 8
-ctest --test-dir build -R '^(test-les-protected-cache|test-les-active-ranges|test-metal-moe-phases|test-indexer-keys|test-kv-grow|test-metal-hc-fusion|test-ssd-rows|test-kv-state-compat)$' --output-on-failure
+  test-metal-hc-fusion test-metal-rel-bias test-ssd-rows -j 8
+ctest --test-dir build -R '^(test-les-protected-cache|test-les-active-ranges|test-metal-moe-phases|test-indexer-keys|test-kv-grow|test-metal-hc-fusion|test-metal-rel-bias|test-ssd-rows|test-kv-state-compat)$' --output-on-failure
 PYTHONDONTWRITEBYTECODE=1 python3 tests/test-moeshift-router.py build/bin/moeshift
 .venv/bin/python tests/test-moeshift-onboarding.py
 .venv/bin/python tests/test-moeshift-inference.py build/bin

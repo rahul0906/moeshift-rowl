@@ -126,7 +126,7 @@ struct llama_context {
     // Enabled with LLAMA_MOE_SUMMARY=1; counters are reset to the new snapshot afterwards.
     void print_moe_request_summary(int32_t prompt_n, int32_t generated_n);
     // Internal instrumentation: called by llama_kv_cache when a growth copy completes.
-    void note_kv_growth(int64_t ns);
+    void note_kv_growth(int64_t us);
     // 0 restores hparams top-k. Clamped to [1, hparams.n_expert_used].
     void set_n_expert_used(int32_t n);
     int32_t n_expert_used() const;
@@ -304,13 +304,15 @@ private:
         int64_t prefetch_skipped = 0;
         int64_t decode_miss = 0;
         int64_t decode_bytes = 0;
+        int64_t decode_cached_bytes = 0;
         int64_t prefill_miss = 0;
         int64_t prefill_bytes = 0;
+        int64_t prefill_cached_bytes = 0;
         int64_t kv_grow_events = 0;
-        int64_t kv_grow_ns = 0;
+        int64_t kv_grow_us = 0;
     } moe_summary;
     int64_t moe_kv_grow_events = 0;
-    int64_t moe_kv_grow_ns = 0;
+    int64_t moe_kv_grow_us = 0;
     int64_t moe_scratch_peak = 0;
 
     llama_cparams cparams;

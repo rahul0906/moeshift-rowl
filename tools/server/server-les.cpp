@@ -154,7 +154,9 @@ int main(int argc, char ** argv) {
     // Both ordinary and SSD profiles serve one inference at a time.
     params.n_parallel = 1;
     params.hostname = "127.0.0.1";
-    setenv("LLAMA_MOE_F_NOCACHE", "0", 1);
+    if (!std::getenv("LLAMA_MOE_F_NOCACHE")) {
+        setenv("LLAMA_MOE_F_NOCACHE", "0", 1);
+    }
 
     params.speculative = {};
     const bool streaming_experts = !params.moe_experts.empty();
@@ -179,7 +181,9 @@ int main(int argc, char ** argv) {
             std::cerr << "moeshift: adaptive expert streaming requires decode bank < prefill bank\n";
             return 1;
         }
-        setenv("LLAMA_KV_GROW", "1", 1);
+        if (!std::getenv("LLAMA_KV_GROW")) {
+            setenv("LLAMA_KV_GROW", "1", 1);
+        }
         params.n_batch = params.n_ubatch = params.les_prefill_max_tokens;
         params.moe_slot_bank = params.les_prefill_bank;
         setenv("LLAMA_LES_DECODE_BANK", std::to_string(params.les_decode_bank).c_str(), 1);

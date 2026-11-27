@@ -128,7 +128,10 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Predict `3` experts, read `2` |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; overlap prefill reads with computation |
 | `env.LLAMA_MOE_IO_THREADS` | `4`; parallel expert reads per I/O wave. Values are integers in `1..64`. Raise it when storage can serve more concurrent reads; lower it to reduce contention. |
+| `env.LLAMA_MOE_SCHEDULER_POLICY` | `balanced`; `demand-first` stops lookahead prefetch reads while a demand read is active. Use it for cold-storage sweeps or when demand latency dominates. |
+| `env.LLAMA_MOE_F_NOCACHE` | `0`; when `1`, expert reads bypass the macOS page cache (`auto` bypasses only during prefill). Diagnostic for cold-storage measurements; it does not change the model bytes. |
 | `env.LLAMA_MOE_REL_POS_DENSE` | `0`; when `1`, build the dense `[n_kv, n_tokens]` relative-position matrix instead of the compact single-stream path. Diagnostic/fallback comparison only. |
+| `env.LLAMA_KV_GROW`, `env.LLAMA_KV_GROW_STEP` | SSD profiles enable `LLAMA_KV_GROW=1` by default; set it to `0` for eager allocation. `LLAMA_KV_GROW_STEP` takes a minimum increment in cells; capacity grows by at least that much and is rounded to the cache padding. Without a step, capacity doubles. A smaller step lowers the transient growth peak at the cost of more copies. |
 | `env.LLAMA_MOE_SUMMARY` | `0`; when `1`, print one `moeshift: request-summary` line per finished request with expert reads, prefetch use and wait, KV growth and peak graph scratch. |
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |

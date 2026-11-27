@@ -37,7 +37,8 @@ CASE_ARGS = {'ctx-size', 'ctx-checkpoints', 'prefill-max-tokens', 'threads',
 CASE_ENV = {'LLAMA_MOE_PROTECTED_SLOTS', 'LLAMA_GPU_KEEPALIVE', 'LLAMA_MOE_IO_THREADS',
             'LLAMA_MOE_PREFETCH_READ', 'LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH',
             'LLAMA_MOE_LOOKAHEAD_PREFETCH', 'LLAMA_MOE_PREFILL_PIPELINE',
-            'LLAMA_MOE_REL_POS_DENSE'}
+            'LLAMA_MOE_REL_POS_DENSE', 'LLAMA_MOE_SUMMARY', 'LLAMA_MOE_SCHEDULER_POLICY',
+            'LLAMA_MOE_F_NOCACHE', 'LLAMA_KV_GROW', 'LLAMA_KV_GROW_STEP'}
 DEFAULT_RETRIEVAL_VALUES = ('KX7M-Q2PL-9R4T', 'B4WN-8HZC-3J6V', 'F9SD-5TKA-7MQE')
 
 
@@ -871,11 +872,21 @@ def check_port(port):
             raise ValueError(f'Port {port} is already in use; choose another with --port.') from error
 
 
+def resolve_executable(binary):
+    path = Path(binary)
+    if not path.is_absolute() and path.parent == Path('.'):
+        found = shutil.which(str(path))
+        if found:
+            path = Path(found)
+    path = path.resolve()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError('MoEShift binary is not executable; pass its path with --binary.')
+    return path
+
+
 @contextmanager
 def experiment_server(binary, config_path, port, log_path, startup_timeout=60, cleanup_timeout=10):
-    binary = Path(binary)
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise ValueError('MoEShift binary is not executable; pass its path with --binary.')
+    binary = resolve_executable(binary)
     check_port(port)
     log = Path(log_path).open('ab')
     process = subprocess.Popen([str(binary), '--config', str(config_path), '--port', str(port)],
@@ -1071,10 +1082,22 @@ def _summary_fields(line):
     return fields
 
 
+def decode_expert_bytes_per_token(diagnostics, predicted_n):
+    """Prefer the parsed metric (which includes lookahead); otherwise recompute."""
+    parsed = diagnostics.get('expert_bytes_per_generated_token')
+    if finite(parsed):
+        return parsed
+    decode = diagnostics.get('decode_read_bytes')
+    if finite(decode) and predicted_n:
+        return (decode + (diagnostics.get('lookahead_read_bytes') or 0)) / predicted_n
+    return None
+
+
 def parse_diagnostics(text, predicted_n=None):
     result = {'worker_diagnostics_seen': bool(text.strip()),
               'kv_growth_events': [], 'runtime_read_bytes': None,
               'prefill_read_bytes': None, 'decode_read_bytes': None,
+              'lookahead_read_bytes': None, 'cached_copy_bytes': None,
               'expert_bytes_per_generated_token': None,
               'cache_misses': None, 'cache_hits': None, 'cache_hits_source': None,
               'demand_read_wait_ms': 0.0, 'demand_read_wait_count': 0,
@@ -1129,7 +1152,17 @@ def parse_diagnostics(text, predicted_n=None):
     if summary is not None and 'decode_read_mib' in summary:
         result['decode_read_bytes'] = int(summary.get('decode_read_mib', 0.0) * 1024 * 1024)
         result['prefill_read_bytes'] = int(summary.get('prefill_read_mib', 0.0) * 1024 * 1024)
-        result['runtime_read_bytes'] = result['decode_read_bytes'] + result['prefill_read_bytes']
+        if 'read_mib' in summary:
+            result['runtime_read_bytes'] = int(summary['read_mib'] * 1024 * 1024)
+        else:
+            result['runtime_read_bytes'] = result['decode_read_bytes'] + result['prefill_read_bytes']
+        result['cached_copy_bytes'] = int((summary.get('decode_cached_mib', 0.0) +
+                                           summary.get('prefill_cached_mib', 0.0)) * 1024 * 1024)
+        if 'lookahead_read_mib' in summary:
+            result['lookahead_read_bytes'] = int(summary['lookahead_read_mib'] * 1024 * 1024)
+        else:
+            result['lookahead_read_bytes'] = max(
+                0, result['runtime_read_bytes'] - result['decode_read_bytes'] - result['prefill_read_bytes'])
         result['cache_misses'] = int(summary.get('decode_miss', 0) + summary.get('prefill_miss', 0))
         result['demand_read_wait_count'] = int(summary.get('prefetch_wait', 0))
         result['demand_read_wait_ms'] = summary.get('prefetch_wait_ms', 0.0)
@@ -1141,12 +1174,22 @@ def parse_diagnostics(text, predicted_n=None):
             result['scratch_peak_bytes'] = int(summary['scratch_peak_mib'] * 1024 * 1024)
         result['io_stats_source'] = 'request-summary (per request)'
         result['demand_read_wait_note'] = 'lookahead/prefetch wait; demand-read wait is not separately reported'
+        if 'kv_grow_events' in summary:
+            result['kv_growth_count'] = int(summary['kv_grow_events'])
+            result['kv_growth_ms'] = summary.get('kv_grow_ms', 0.0)
+            if result['kv_growth_count'] and not result['kv_growth_events']:
+                # The per-resize lines are logged below the worker's default verbosity;
+                # the request summary still carries the count and elapsed time.
+                result['kv_growth_events'].append({
+                    'kind': 'request-summary', 'count': result['kv_growth_count'],
+                    'total_ms': result['kv_growth_ms']})
     elif last_total is not None:
         result['runtime_read_bytes'] = last_total['bytes']
         result['cache_misses'] = last_total['miss']
         result['io_stats_source'] = 'cumulative total[...] diagnostics (last snapshot)'
     if result['decode_read_bytes'] is not None and predicted_n:
-        result['expert_bytes_per_generated_token'] = result['decode_read_bytes'] / predicted_n
+        decode_io = result['decode_read_bytes'] + (result['lookahead_read_bytes'] or 0)
+        result['expert_bytes_per_generated_token'] = decode_io / predicted_n
     if summary is None:
         result['demand_read_wait_ms'] = demand_ms
         result['demand_read_wait_count'] = demand_count
@@ -2320,8 +2363,9 @@ def run_context(context):
                         'request': request, 'repetitions': 1}
                 case = single_case(spec, context, len(rungs) * 3 + 2)
                 events = case.get('io', {}).get('kv_growth_events', []) if isinstance(case.get('io'), dict) else []
-                case.setdefault('notes', []).append(f"KV growth events observed: {len(events)}")
-                if not events:
+                growth_count = case.get('io', {}).get('kv_growth_count', len(events))
+                case.setdefault('notes', []).append(f"KV growth events observed: {growth_count}")
+                if not growth_count:
                     case['notes'].append('no KV growth event appeared in the captured worker diagnostics')
                 record_case(context, case)
 
@@ -2432,15 +2476,16 @@ def run_conversation_variant(context, checkpoint, workload):
         log_text, _ = read_log_since(log_path, offset)
         diagnostics = parse_diagnostics(log_text, data['measurements'].get('predicted_n'))
         if not str(diagnostics.get('io_stats_source', '')).startswith('request-summary'):
-            for key in ('runtime_read_bytes', 'decode_read_bytes', 'prefill_read_bytes', 'cache_misses'):
+            for key in ('runtime_read_bytes', 'decode_read_bytes', 'prefill_read_bytes',
+                        'lookahead_read_bytes', 'cached_copy_bytes', 'cache_misses'):
                 current = diagnostics.get(key)
                 previous = previous_io.get(key, 0)
                 if finite(current) and current >= previous:
                     diagnostics[key] = current - previous
                     previous_io[key] = current
-        if finite(diagnostics.get('decode_read_bytes')) and data['measurements'].get('predicted_n'):
-            diagnostics['expert_bytes_per_generated_token'] = (
-                diagnostics['decode_read_bytes'] / data['measurements']['predicted_n'])
+        metric = decode_expert_bytes_per_token(diagnostics, data['measurements'].get('predicted_n'))
+        if metric is not None:
+            diagnostics['expert_bytes_per_generated_token'] = metric
         data['io'] = diagnostics
         cache_n = data['measurements'].get('cache_n')
         data['notes'].append(f'cache_n={cache_n}')
@@ -2582,6 +2627,35 @@ def case_match_key(case):
     return json.dumps(fields, sort_keys=True) if fields else case.get('name')
 
 
+def group_cases(report):
+    grouped = {}
+    for case in report['cases']:
+        grouped.setdefault(case_match_key(case), []).append(case)
+    return grouped
+
+
+def index_cases(grouped, name_keys):
+    """Index cases, using names only for workloads that collide in either report.
+
+    The same workload can appear once in one report and several times in the
+    other. Deciding per workload across both reports keeps the shared case
+    comparable while preserving the distinct variants.
+    """
+    indexed = {}
+    for key, cases in grouped.items():
+        if key not in name_keys:
+            indexed[key] = cases[0]
+            continue
+        seen = {}
+        for case in cases:
+            name = case['name']
+            count = seen.get(name, 0)
+            seen[name] = count + 1
+            suffix = name if count == 0 else f'{name}#{count}'
+            indexed[f'{key}\x00{suffix}'] = case
+    return indexed
+
+
 def case_metrics(case):
     measurements = case.get('measurements') if isinstance(case.get('measurements'), dict) else {}
     result = {key: measurements.get(key) for key in COMPARE_METRICS}
@@ -2602,8 +2676,12 @@ def _outcome(case):
 def compare_experiment_reports(report_a, report_b):
     alias_a = (report_a.get('model') or {}).get('alias')
     alias_b = (report_b.get('model') or {}).get('alias')
-    cases_a = {case_match_key(case): case for case in report_a['cases']}
-    cases_b = {case_match_key(case): case for case in report_b['cases']}
+    groups_a = group_cases(report_a)
+    groups_b = group_cases(report_b)
+    name_keys = {key for key in set(groups_a) | set(groups_b)
+                 if len(groups_a.get(key, [])) > 1 or len(groups_b.get(key, [])) > 1}
+    cases_a = index_cases(groups_a, name_keys)
+    cases_b = index_cases(groups_b, name_keys)
     entries = []
     for key in sorted(set(cases_a) | set(cases_b)):
         case_a = cases_a.get(key)
@@ -2723,6 +2801,7 @@ def run_experiment(args, suite):
         if args.config is None:
             raise ValueError('the smoke suite requires --profile or --config')
         profile = load_config_profile(args.config)
+    args.binary = str(resolve_executable(args.binary))
     with tempfile.TemporaryDirectory(prefix='moeshift-experiment-') as temporary:
         tempdir = Path(temporary)
         path, report = start_experiment_report(args, suite, profile)

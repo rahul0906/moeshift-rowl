@@ -136,12 +136,20 @@ struct les_worker {
                 env[key] = value.substr(separator + 1);
             }
         }
+        // These runtime controls belong to the profile. A shell value must not leak in,
+        // including through the process environment inherited by the worker.
+        for (const char * key : {"LLAMA_MOE_F_NOCACHE", "LLAMA_MOE_SCHEDULER_POLICY",
+                                 "LLAMA_KV_GROW", "LLAMA_KV_GROW_STEP"}) {
+            env.erase(key);
+        }
         if (profile.contains("env")) {
             for (const auto & item : profile.at("env").items()) {
                 env[item.key()] = scalar(item.value());
             }
         }
-        env["LLAMA_MOE_F_NOCACHE"] = "0";
+        if (!env.count("LLAMA_MOE_F_NOCACHE")) {
+            env["LLAMA_MOE_F_NOCACHE"] = "0";
+        }
         std::vector<std::string> environment;
         for (const auto & item : env) {
             environment.push_back(item.first + "=" + item.second);
@@ -230,7 +238,9 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         "LLAMA_GPU_KEEPALIVE", "LLAMA_MOE_DECODE_WINDOW", "LLAMA_MOE_LOOKAHEAD_PREFETCH",
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
         "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET",
-        "LLAMA_MOE_IO_THREADS", "LLAMA_MOE_SUMMARY", "LLAMA_MOE_REL_POS_DENSE"};
+        "LLAMA_MOE_IO_THREADS", "LLAMA_MOE_SUMMARY", "LLAMA_MOE_REL_POS_DENSE",
+        "LLAMA_MOE_SCHEDULER_POLICY", "LLAMA_MOE_F_NOCACHE",
+        "LLAMA_KV_GROW", "LLAMA_KV_GROW_STEP"};
     for (const auto & entry : models.items()) {
         scalar(entry.key());
         check_keys(entry.value(), {"args", "env"});
@@ -264,6 +274,28 @@ void validate_config(const json & config, const std::filesystem::path & base, st
             const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), threads);
             require(error == std::errc() && end == value.data() + value.size() && threads >= 1 && threads <= 64,
                     "LLAMA_MOE_IO_THREADS must be an integer in 1..64");
+        }
+        if (env.contains("LLAMA_MOE_SCHEDULER_POLICY")) {
+            const auto value = scalar(env.at("LLAMA_MOE_SCHEDULER_POLICY"));
+            require(value == "balanced" || value == "demand-first",
+                    "LLAMA_MOE_SCHEDULER_POLICY must be balanced or demand-first");
+        }
+        if (env.contains("LLAMA_MOE_F_NOCACHE")) {
+            const auto value = scalar(env.at("LLAMA_MOE_F_NOCACHE"));
+            require(value == "0" || value == "1" || value == "auto",
+                    "LLAMA_MOE_F_NOCACHE must be 0, 1 or auto");
+        }
+        for (const auto & key : {"LLAMA_KV_GROW", "LLAMA_KV_GROW_STEP"}) {
+            if (!env.contains(key)) continue;
+            const auto value = scalar(env.at(key));
+            int parsed = 0;
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            const bool valid = error == std::errc() && end == value.data() + value.size() && parsed >= 0;
+            if (std::string(key) == "LLAMA_KV_GROW") {
+                require(valid && parsed <= 1, "LLAMA_KV_GROW must be 0 or 1");
+            } else {
+                require(valid && parsed <= (1 << 20), "LLAMA_KV_GROW_STEP must be an integer in 0..1048576");
+            }
         }
         if (env.contains("LLAMA_MOE_PROTECTED_SLOTS") && scalar(env.at("LLAMA_MOE_PROTECTED_SLOTS")) != "0") {
             require(env.contains("LLAMA_MOE_DECODE_WINDOW") && scalar(env.at("LLAMA_MOE_DECODE_WINDOW")) == "12" &&
