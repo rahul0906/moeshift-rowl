@@ -58,6 +58,7 @@ Hover over, focus, or tap the context ring beside **Send** to see how much of th
 active model's context is occupied and review token usage. Scroll up during a
 reply to pause auto-scroll, or return to the bottom to follow the live reply.
 Open **Reasoning** on a reply to read reasoning text when the model emits it.
+Use **Copy** on a prompt or reply to copy its text to the clipboard.
 Use the appearance menu to choose System, Light or Dark.
 
 ```sh

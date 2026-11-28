@@ -81,6 +81,10 @@
     .message-head { display: flex; align-items: baseline; gap: 9px; margin-bottom: 6px; }
     .message-name { font-size: 12px; font-weight: 700; }
     .message-time { color: var(--muted); font-size: 11px; }
+    .copy-button { min-height: 32px; margin: -6px 0 -6px auto; padding: 3px 5px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: 11px; font-weight: 560; }
+    .copy-button:hover { background: var(--hover); color: var(--ink); }
+    .copy-button[hidden] { display: none; }
+    .copy-button[data-state="error"] { color: var(--error-ink); }
     .message-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.72; font-size: 14px; color: var(--ink); }
     .reasoning { margin: 0 0 11px; border-left: 2px solid #a6bbd0; padding-left: 11px; color: var(--muted); }
     .reasoning summary { cursor: pointer; font-size: 12px; font-weight: 620; color: var(--muted); }
@@ -423,10 +427,38 @@
         const time = document.createElement('span');
         time.className = 'message-time';
         time.textContent = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date());
+        const copyButton = document.createElement('button');
+        copyButton.className = 'copy-button';
+        copyButton.type = 'button';
+        copyButton.textContent = 'Copy';
+        const copyLabel = role === 'assistant' ? "Copy MoEShift's reply" : 'Copy your message';
+        copyButton.setAttribute('aria-label', copyLabel);
+        if (role === 'assistant') copyButton.hidden = true;
         const body = document.createElement('div');
         body.className = 'message-text';
         body.textContent = text;
-        head.append(name, time);
+        head.append(name, time, copyButton);
+        let copyFeedbackTimer = null;
+        copyButton.addEventListener('click', async () => {
+          const messageText = body.textContent;
+          if (!messageText || copyButton.hidden) return;
+          try {
+            await navigator.clipboard.writeText(messageText);
+            copyButton.textContent = 'Copied';
+            copyButton.setAttribute('aria-label', role === 'assistant' ? "Copied MoEShift's reply" : 'Copied your message');
+            copyButton.dataset.state = 'copied';
+          } catch {
+            copyButton.textContent = 'Copy failed';
+            copyButton.setAttribute('aria-label', role === 'assistant' ? "Could not copy MoEShift's reply" : 'Could not copy your message');
+            copyButton.dataset.state = 'error';
+          }
+          clearTimeout(copyFeedbackTimer);
+          copyFeedbackTimer = setTimeout(() => {
+            copyButton.textContent = 'Copy';
+            copyButton.setAttribute('aria-label', copyLabel);
+            delete copyButton.dataset.state;
+          }, 1400);
+        });
         content.append(head);
         let reasoning = null;
         let reasoningBody = null;
@@ -452,7 +484,7 @@
         article.append(avatar, content);
         messagesEl.append(article);
         if (follow) scrollToBottom(true);
-        return { article, body, reasoning, reasoningBody, meta };
+        return { article, body, copyButton, reasoning, reasoningBody, meta };
       }
       function setPending(isPending) {
         pending = isPending;
@@ -507,6 +539,7 @@
           if (!assistantText) setStatus('Writing reply…', true);
           assistantText += text;
           assistantNode.body.textContent = assistantText;
+          assistantNode.copyButton.hidden = false;
         }
         if (event.timings || event.usage) renderReplyStats();
         renderContext();
