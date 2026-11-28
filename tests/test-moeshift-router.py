@@ -251,11 +251,61 @@ class RouterTest(RouterFixture):
             self.assertNotEqual(result.returncode, 0)
 
     def test_worker_rejects_speculative_options(self):
-        for option in ("--spec-type", "--model-draft", "--parallel"):
+        for option in ("--draft", "--parallel"):
             result = subprocess.run([BINARY, "--worker", option, "none"],
                                     capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 1)
             self.assertIn(b"Unsupported worker option", result.stderr)
+
+    def test_inkling_dflash_options_are_resolved_and_forwarded(self):
+        self.stop()
+        source = json.loads((Path(__file__).resolve().parents[1] / "configs/inkling-2-mini.json").read_text())
+        profile = source["models"]["inkling-2-mini"]
+        profile["args"].update({
+            "model": "target.gguf", "moe-experts": "experts", "spec-type": "draft-dflash2",
+            "spec-draft-model": "draft.gguf", "spec-draft-n-max": 6, "spec-draft-n-min": 2,
+            "spec-draft-ngl": "all", "spec-draft-type-k": "q8_0", "spec-draft-type-v": "q8_0",
+        })
+        profile["args"]["alias"] = "inkling-custom"
+        self.config["models"] = {"inkling-custom": profile}
+        self.path.write_text(json.dumps(self.config))
+        self.proc = subprocess.Popen([BINARY, "--config", str(self.path)],
+                                     env=dict(os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+                                     stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if self.request("GET", "/health")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        worker = self.infer("inkling-custom")
+        self.assertEqual(worker["args"]["--spec-type"], "draft-dflash2")
+        self.assertEqual(worker["args"]["--spec-draft-model"], str(self.root / "draft.gguf"))
+        self.assertEqual(worker["args"]["--spec-draft-n-max"], "6")
+        self.assertEqual(worker["args"]["--spec-draft-n-min"], "2")
+        self.assertEqual(worker["args"]["--spec-draft-ngl"], "all")
+        self.assertEqual(worker["args"]["--spec-draft-type-k"], "q8_0")
+        self.assertEqual(worker["args"]["--spec-draft-type-v"], "q8_0")
+
+    def test_dflash_configuration_requires_inkling_and_valid_pair(self):
+        self.stop()
+        a = self.config["models"]["a"]
+        a["args"].update({"spec-type": "draft-dflash2", "spec-draft-model": "draft.gguf"})
+        experts = a["args"].pop("moe-experts")
+        self.path.write_text(json.dumps(self.config))
+        result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+        self.assertIn(b"DFlash2 requires an Inkling SSD profile with moe-experts", result.stderr)
+        a["args"]["moe-experts"] = experts
+        del a["args"]["spec-type"]
+        self.path.write_text(json.dumps(self.config))
+        result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+        self.assertIn(b"DFlash2 requires spec-type and spec-draft-model", result.stderr)
+        a["args"]["spec-type"] = "draft-simple"
+        self.path.write_text(json.dumps(self.config))
+        result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+        self.assertIn(b"MoEShift only supports spec-type draft-dflash2", result.stderr)
 
     def test_cli_overrides(self):
         self.stop()
@@ -401,6 +451,12 @@ class RouterTest(RouterFixture):
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"moe-experts requires a qwen4exp, qwen35moe or inkling2_loop", result.stderr)
+        result = subprocess.run([BINARY, "--worker", "--model", str(model),
+                                 "--moe-experts", str(self.root / "experts"),
+                                 "--spec-type", "draft-dflash2", "--spec-draft-model", "draft.gguf"],
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"DFlash2 requires an inkling2_loop target GGUF model", result.stderr)
         result = subprocess.run([BINARY, "--worker", "--model", str(model)],
                                 capture_output=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)

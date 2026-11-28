@@ -77,6 +77,15 @@ static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32
     return ret;
 }
 
+static void test_dflash_gguf_names() {
+    const LLM_KV kv(LLM_ARCH_DFLASH);
+    const LLM_TN tn(LLM_ARCH_DFLASH);
+    GGML_ASSERT(kv(LLM_KV_DFLASH_BLOCK_SIZE) == "dflash.block_size");
+    GGML_ASSERT(kv(LLM_KV_TARGET_VISITS) == "dflash.target_visits");
+    GGML_ASSERT(tn(LLM_TENSOR_DFLASH_ATTN_CONV_BASE, 2).str() == "blk.2.attn_conv_base");
+    GGML_ASSERT(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV, "weight").str() == "selector_predecessor_codebook.weight");
+}
+
 static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     gguf_context_ptr ret(gguf_init_empty());
     llama_model_saver ms(arch, ret.get());
@@ -658,6 +667,7 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
+    test_dflash_gguf_names();
     std::random_device rd;
 
     llm_arch arch = LLM_ARCH_UNKNOWN;

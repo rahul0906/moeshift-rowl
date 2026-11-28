@@ -101,6 +101,8 @@ LLAMA_API void llama_set_embeddings_pre_norm(struct llama_context * ctx, bool va
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_pre_norm    (struct llama_context * ctx);
+// Architecture-specific speculative output, enabled through llama_set_embeddings_pre_norm.
+LLAMA_API float * llama_get_embeddings_nextn       (struct llama_context * ctx);
 
 // LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);
 LLAMA_API float * llama_get_embeddings_pre_norm_ith(struct llama_context * ctx, int32_t i);

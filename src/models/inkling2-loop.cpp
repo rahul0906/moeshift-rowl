@@ -469,6 +469,10 @@ ggml_tensor * llama_model_inkling2_loop::graph::build_layer(int il, int ip, ggml
         ggml_tensor * messages, const loop_layer * loop) {
     GGML_ASSERT((messages == nullptr) == (loop == nullptr));
 
+    // DFlash2 may request repeated loop visits. Preserve each execution slot,
+    // even when several slots share one physical layer's weights.
+    res->t_layer_inp[il] = cur;
+
     const auto & layer = inkling.layers[ip];
     const auto & extra = inkling.weights[ip];
 
@@ -629,6 +633,9 @@ ggml_tensor * llama_model_inkling2_loop::graph::build_layer(int il, int ip, ggml
 void llama_model_inkling2_loop::graph::build_output(ggml_tensor * cur, ggml_tensor * blocks) {
     cur = ggml_reshape_2d(ctx0, mix(residual_states(blocks, cur), inkling.output_res_query), n_embd, n_tokens);
     cur = build_norm(cur, inkling.output_norm, nullptr, LLM_NORM_RMS, -1);
+    if (cparams.embeddings_layer_inp.size() > size_t(n_layer) && cparams.embeddings_layer_inp[n_layer]) {
+        res->t_layer_inp[n_layer] = cur;
+    }
 
     if (inp_out_ids) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);

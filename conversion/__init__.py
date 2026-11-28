@@ -17,6 +17,7 @@ __all__ = [
 
 
 TEXT_MODEL_MAP: dict[str, str] = {
+    "DFlash2DraftModel": "dflash",
     "AfmoeForCausalLM": "afmoe",
     "ApertusForCausalLM": "llama",
     "ArceeForCausalLM": "llama",

@@ -170,11 +170,11 @@ The harness owns only the processes it starts. It refuses an occupied port,
 starts the server with a temporary copy of the MoEShift JSON configuration, and
 stops that process group on success, failure, SIGINT or SIGTERM. Runtime tuning
 stays in MoEShift JSON. The profile supplies workloads and optional per-case
-variants; the harness copies the selected model configuration, resolves model
-and expert paths to absolute paths, changes only the case variant, and removes the
+variants; the harness copies the selected model configuration, resolves model,
+expert, and draft-model paths to absolute paths, changes only the case variant, and removes the
 temporary directory. Supported variants are `args.ctx-size`,
 `args.ctx-checkpoints`, `args.prefill-max-tokens`, `args.threads`,
-`args.cache-type-k`, `args.cache-type-v`, and the expert environment keys
+`args.cache-type-k`, `args.cache-type-v`, DFlash2 draft arguments, and the expert environment keys
 `LLAMA_MOE_PROTECTED_SLOTS`, `LLAMA_GPU_KEEPALIVE`, `LLAMA_MOE_IO_THREADS`,
 `LLAMA_MOE_PREFETCH_READ`, `LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`,
 `LLAMA_MOE_LOOKAHEAD_PREFETCH`, `LLAMA_MOE_PREFILL_PIPELINE`,
@@ -325,6 +325,10 @@ The local report is `moeshift-experiment-v1`, `schema_version` 1, and contains:
   lookahead/prefetch wait, peak graph
   scratch, and the effective settings. Demand-read wait is not separately exposed
   by the runtime.
+- Draft-enabled responses also report the server's `draft_n` and
+  `draft_n_accepted` counters and their ratio. These are null for target-only
+  runs or when the server does not return the counters. The runner does not
+  infer acceptance from generated text.
 - Outcomes: `pass`, `unsupported` (including every skipped case),
   `timeout`, `memory_pressure`, `truncation`, `correctness_mismatch`,
   `interrupted`, or `failed`. Partial reports are written after every case and
@@ -345,6 +349,19 @@ failed cases, skipped cases and cases that cannot be compared (for example after
 a model alias change). Incomparable cases do not change the exit status; only a
 missing or invalid report does. Adding `--output-dir` also writes a
 `comparison-<timestamp>.json` file without overwriting an existing one.
+
+To compare Inkling target-only decoding with DFlash2, make two copies of the
+same MoEShift JSON config. Keep target GGUF, experts, context, target GPU/cache
+settings, and all environment values identical; in the second copy add only the
+Inkling DFlash2 `spec-*` arguments described in the configuration guide. Point
+otherwise identical benchmark profile files at each config, and use the same
+workload/profile content and runner options for both runs. Run the same suite
+with `--suite performance` (and optionally `--finalists`) and compare the two
+reports with `--compare`. Cases match by model alias and workload. Review prompt
+and output token counts, acceptance rate, decode throughput, wall time, peak
+worker memory, swap, and expert I/O side by side. Memory and I/O values remain
+null where the platform or runtime cannot attribute them. No benchmark result
+is implied by this workflow.
 
 The fake-server checks for both the community runner and the local suites need
 no model:

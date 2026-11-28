@@ -94,7 +94,8 @@ Model file paths resolve relative to the configuration file.
 Command-line settings apply to every configured model. The JSON configuration is the
 single source of runtime tuning: shell variables starting with `LLAMA_`, `GGML_`,
 `LES_` and `MB_` are not inherited by inference workers. Parallelism is fixed to
-1; external hosts and speculative-decoding options are rejected.
+1; external hosts are rejected. Draft-model speculation is opt-in and currently
+limited to DFlash2 with the Inkling SSD profile.
 
 Set `"timeout": 1200` at the JSON root to allow up to 20 minutes of HTTP
 read/write inactivity. `--timeout 1200` overrides this value. This is not a total
@@ -122,6 +123,9 @@ The policy scores actual router demand with a 32-step half-life.
 | `args.n-gpu-layers`, `args.flash-attn` | `99`, `on`; expert execution requires Metal |
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` KV quantization; the Qwen4Exp indexer stores keys only |
 | `args.no-mmap` | `true` for explicit reads of model weights |
+| `args.spec-type`, `args.spec-draft-model` | Omit to use target-only decoding. For Inkling DFlash2, set `spec-type` to `draft-dflash2` and `spec-draft-model` to the local draft GGUF. The draft path resolves relative to this configuration file. |
+| `args.spec-draft-n-max`, `args.spec-draft-n-min` | Maximum and minimum draft tokens; defaults are `3` and `0`. `n-max` must be positive and `n-min` cannot exceed it. |
+| `args.spec-draft-ngl`, `args.spec-draft-type-k`, `args.spec-draft-type-v` | Optional draft GPU layer placement (`all`, `auto`, or a layer count) and draft KV cache formats. These settings affect the draft model only. |
 | `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer |
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `24` additional protected slots for Qwen and `6` for Inkling. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH` | `1`; enable predictive expert reads |
@@ -141,6 +145,38 @@ Use the argument names as CLI overrides (`--ctx-size`, `--threads`, etc.).
 `--moe-decode-window` and `--moe-protected-slots`. Other environment entries are
 set in the model configuration. Stop with Ctrl-C. The worker, its readers and the GPU
 keepalive terminate with the server, including after a forced server exit.
+
+### Optional Inkling DFlash2 draft
+
+DFlash2 is available only for an Inkling target with SSD experts. Add these
+entries to the Inkling model's `args` object to opt in; leave
+them out for target-only inference. Keep the target model, expert directory,
+context, cache, and other settings the same when comparing modes.
+
+```json
+"spec-type": "draft-dflash2",
+"spec-draft-model": "/path/to/inkling-dflash2-draft.gguf",
+"spec-draft-n-max": 7,
+"spec-draft-n-min": 0,
+"spec-draft-ngl": "all",
+"spec-draft-type-k": "q8_0",
+"spec-draft-type-v": "q8_0"
+```
+
+The draft GGUF is an additional local model file and is not downloaded by the
+server. Use a draft prepared for Inkling 2 Mini and retain its license. MoEShift
+checks the target GGUF architecture at worker startup and rejects DFlash2 when
+the Inkling expert profile or the type/model pair is incomplete. Draft acceptance and resource use depend on the model files and
+machine; measure them locally before drawing conclusions.
+
+On an 18 GB M3 Pro, the DFlash2 selector may require setting
+`args.prefill-max-tokens` to `256`; `3072` caused a Metal out-of-memory failure
+in the measured setup. Keep the same prefill limit for target-only and DFlash2
+arms in a paired comparison so the prefill workload is controlled.
+
+To convert the official HF draft snapshot locally, see the
+[DFlash2 conversion guide](../docs/les/dflash2-conversion.md). Its matching
+target GGUF is used only as a tokenizer and loop-metadata donor.
 
 The installed template is `share/moeshift/moeshift.json`. Guided setup writes only the selected model configuration. Manual setup copies both example model configurations and prints the config location. File paths in the generated model configuration are absolute. Downloaded GGUFs and experts live under `~/.moeshift/models/<model-id>/`; local GGUFs stay in place.
 

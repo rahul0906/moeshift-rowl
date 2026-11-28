@@ -152,6 +152,10 @@ def parse_args() -> argparse.Namespace:
         "--fp8-as-q8", action="store_true",
         help="Store tensors dequantized from FP8 as Q8_0 instead of BF16/F16.",
     )
+    parser.add_argument(
+        "--vocab-donor", type=Path,
+        help="GGUF supplying tokenizer metadata for architectures without tokenizer files (DFlash2 only); donor tensors are ignored.",
+    )
 
     args = parser.parse_args()
     if not args.print_supported_models and args.model is None:
@@ -229,6 +233,15 @@ def main() -> None:
         if not is_mistral_format:
             model_architecture = get_model_architecture(hparams, model_type)
             logger.info(f"Model architecture: {model_architecture}")
+            if args.vocab_donor is not None and model_architecture != "DFlash2DraftModel":
+                logger.error("--vocab-donor is only supported for DFlash2DraftModel")
+                sys.exit(1)
+            if model_architecture == "DFlash2DraftModel" and args.vocab_donor is None:
+                logger.error("DFlash2 conversion requires --vocab-donor pointing to the matching target GGUF")
+                sys.exit(1)
+            if args.vocab_donor is not None and not args.vocab_donor.is_file():
+                logger.error(f"Vocabulary donor GGUF not found: {args.vocab_donor}")
+                sys.exit(1)
             try:
                 model_class = get_model_class(model_architecture, mmproj=(model_type == ModelType.MMPROJ))
             except NotImplementedError:
@@ -270,6 +283,7 @@ def main() -> None:
                                      sentence_transformers_dense_modules=args.sentence_transformers_dense_modules,
                                      fuse_gate_up_exps=args.fuse_gate_up_exps,
                                      fp8_as_q8=args.fp8_as_q8,
+                                     vocab_donor_path=args.vocab_donor,
                                      )
 
         if args.vocab_only:

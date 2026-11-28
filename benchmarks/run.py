@@ -27,13 +27,16 @@ PAYLOADS = Path(__file__).resolve().parent
 REPO_ROOT = PAYLOADS.parent
 TIMINGS = ('cache_n', 'prompt_n', 'prompt_ms', 'prompt_per_second',
            'predicted_n', 'predicted_ms', 'predicted_per_second')
+OPTIONAL_SPEC_TIMINGS = ('draft_n', 'draft_n_accepted')
 EXPERIMENT_PROTOCOL = 'moeshift-experiment-v1'
 COMPARISON_PROTOCOL = 'moeshift-experiment-compare-v1'
 SUITES = ('smoke', 'performance', 'context', 'conversation')
 OUTCOMES = ('pass', 'unsupported', 'timeout', 'memory_pressure', 'truncation',
             'correctness_mismatch', 'interrupted', 'failed')
 CASE_ARGS = {'ctx-size', 'ctx-checkpoints', 'prefill-max-tokens', 'threads',
-             'cache-type-k', 'cache-type-v'}
+             'cache-type-k', 'cache-type-v', 'spec-type', 'spec-draft-model',
+             'spec-draft-n-max', 'spec-draft-n-min', 'spec-draft-ngl',
+             'spec-draft-type-k', 'spec-draft-type-v'}
 CASE_ENV = {'LLAMA_MOE_PROTECTED_SLOTS', 'LLAMA_GPU_KEEPALIVE', 'LLAMA_MOE_IO_THREADS',
             'LLAMA_MOE_PREFETCH_READ', 'LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH',
             'LLAMA_MOE_LOOKAHEAD_PREFETCH', 'LLAMA_MOE_PREFILL_PIPELINE',
@@ -99,6 +102,8 @@ def measure(port, payload):
     wall_ms = (time.perf_counter() - start) * 1000
     try:
         timings = {key: response['timings'][key] for key in TIMINGS}
+        speculation = {key: response['timings'][key] for key in OPTIONAL_SPEC_TIMINGS
+                       if key in response['timings']}
         usage = {key: response['usage'][key] for key in ('prompt_tokens', 'completion_tokens')}
         finish = response['choices'][0]['finish_reason']
         for key, value in {**timings, **usage}.items():
@@ -113,7 +118,7 @@ def measure(port, payload):
     except (KeyError, IndexError, TypeError) as error:
         raise ValueError('Missing or invalid benchmark metrics in server response.') from error
     return {'wall_ms': wall_ms, 'inference_ms': timings['prompt_ms'] + timings['predicted_ms'],
-            'timings': timings, 'usage': usage, 'finish_reason': finish}
+            'timings': timings, 'speculation': speculation, 'usage': usage, 'finish_reason': finish}
 
 
 def run(args):
@@ -133,6 +138,12 @@ def run(args):
                   for key in ('wall_ms', 'inference_ms')}
         median.update({key: statistics.median(run['timings'][key] for run in runs)
                        for key in ('prompt_ms', 'predicted_ms', 'prompt_per_second', 'predicted_per_second')})
+        median['draft_n'] = _median([run['speculation'].get('draft_n') for run in runs])
+        median['draft_n_accepted'] = _median([run['speculation'].get('draft_n_accepted') for run in runs])
+        median['draft_acceptance_rate'] = _median([
+            run['speculation']['draft_n_accepted'] / run['speculation']['draft_n']
+            for run in runs if finite(run['speculation'].get('draft_n')) and
+            run['speculation']['draft_n'] > 0 and finite(run['speculation'].get('draft_n_accepted'))])
         report['benchmarks'].append({'name': name, 'payload_sha256': hashlib.sha256(payload).hexdigest(),
                                      'warmup': warmup, 'runs': runs, 'median': median})
     # Only allowlisted benchmark fields are saved, never raw responses or config.
@@ -504,7 +515,7 @@ def _absolute_config(config, base_dir):
         args = entry.get('args') if isinstance(entry, dict) else None
         if not isinstance(args, dict):
             continue
-        for key in ('model', 'moe-experts'):
+        for key in ('model', 'moe-experts', 'spec-draft-model'):
             if isinstance(args.get(key), str):
                 args[key] = str(resolve_path(base_dir, args[key], f'configuration args.{key}'))
     return result
@@ -527,6 +538,15 @@ def materialize_config(profile, variant, port, destination):
     for key in ('cache-type-k', 'cache-type-v'):
         if key in variant['args']:
             entry['args'][key] = variant['args'][key]
+    for key in ('spec-type', 'spec-draft-model', 'spec-draft-n-max', 'spec-draft-n-min',
+                'spec-draft-ngl', 'spec-draft-type-k', 'spec-draft-type-v'):
+        if key in variant['args']:
+            value = variant['args'][key]
+            if key == 'spec-draft-model':
+                variant_base = Path(profile['path'] or profile['base_config_path']).parent
+                value = str(resolve_path(variant_base, value,
+                                         'variant args.spec-draft-model'))
+            entry['args'][key] = value
     if 'moe-experts' in entry['args']:
         # Local experiments collect one diagnostic summary per request. This only changes
         # logging; the selected base configuration remains the source of runtime settings.
@@ -1263,12 +1283,15 @@ def _finish_reason(value):
 def measurement_from_response(value, wall_ms):
     try:
         timings = {key: value['timings'][key] for key in TIMINGS}
+        speculation = {key: value['timings'][key] for key in OPTIONAL_SPEC_TIMINGS
+                       if key in value['timings']}
         usage = value.get('usage')
         finish = _finish_reason(value)
     except (KeyError, TypeError) as error:
         raise ValueError('Server response is missing benchmark metrics.') from error
     content = _choice_content(value)
-    return {'timings': timings, 'usage': usage if isinstance(usage, dict) else None,
+    return {'timings': timings, 'speculation': speculation,
+            'usage': usage if isinstance(usage, dict) else None,
             'finish_reason': finish, 'content_sha256': sha256_bytes(content.encode('utf-8')),
             'content_chars': len(content), 'wall_ms': wall_ms, 'e2e_ms': wall_ms,
             'ttft_ms': None, 'inter_token_ms': None, 'streamed': False,
@@ -1298,6 +1321,8 @@ def stream_completion(port, path, payload, timeout):
         if isinstance(event.get('timings'), dict):
             candidate = {key: event['timings'].get(key) for key in TIMINGS}
             if all(value is not None for value in candidate.values()):
+                candidate.update({key: event['timings'][key] for key in OPTIONAL_SPEC_TIMINGS
+                                  if key in event['timings']})
                 timings = candidate
         if isinstance(event.get('usage'), dict):
             usage = event['usage']
@@ -1351,7 +1376,12 @@ def stream_completion(port, path, payload, timeout):
     if (first_content is not None and last_content is not None and last_content > first_content
             and finite(predicted_n) and predicted_n > 1):
         inter_token = (last_content - first_content) * 1000 / (predicted_n - 1)
-    return {'timings': timings, 'usage': usage if isinstance(usage, dict) else None,
+    speculation = ({key: timings[key] for key in OPTIONAL_SPEC_TIMINGS if key in timings}
+                   if timings else {})
+    if timings:
+        timings = {key: timings[key] for key in TIMINGS}
+    return {'timings': timings, 'speculation': speculation,
+            'usage': usage if isinstance(usage, dict) else None,
             'finish_reason': finish_reason, 'content_sha256': sha256_bytes(content.encode('utf-8')),
             'content_chars': len(content), 'wall_ms': wall_ms, 'e2e_ms': wall_ms,
             'ttft_ms': ttft, 'inter_token_ms': inter_token, 'streamed': True,
@@ -1449,6 +1479,9 @@ def summarize_run(measurement):
     inter_token = measurement.get('inter_token_ms')
     if inter_token is None and predicted_n > 0 and timings['predicted_ms'] > 0:
         inter_token = timings['predicted_ms'] / predicted_n
+    speculation = measurement.get('speculation') or {}
+    draft_n = speculation.get('draft_n')
+    draft_n_accepted = speculation.get('draft_n_accepted')
     return {'wall_ms': measurement['wall_ms'], 'e2e_ms': measurement.get('e2e_ms', measurement['wall_ms']),
             'inference_ms': timings['prompt_ms'] + timings['predicted_ms'],
             'prompt_ms': timings['prompt_ms'],
@@ -1463,6 +1496,9 @@ def summarize_run(measurement):
             'finish_reason': measurement.get('finish_reason'),
             'content_sha256': measurement.get('content_sha256'),
             'content_chars': measurement.get('content_chars'),
+            'draft_n': draft_n, 'draft_n_accepted': draft_n_accepted,
+            'draft_acceptance_rate': (draft_n_accepted / draft_n
+                                      if finite(draft_n) and draft_n > 0 and finite(draft_n_accepted) else None),
             'sse_done': measurement.get('sse_done')}
 
 
@@ -1476,7 +1512,8 @@ def aggregate_runs(runs, resources=None):
         return {}
     keys = ('wall_ms', 'e2e_ms', 'inference_ms', 'prompt_ms', 'prefill_tokens_per_second',
             'prompt_n', 'cache_n', 'predicted_ms', 'decode_tokens_per_second', 'predicted_n',
-            'ttft_ms', 'inter_token_ms', 'server_decode_ms_per_token')
+            'ttft_ms', 'inter_token_ms', 'server_decode_ms_per_token', 'draft_n',
+            'draft_n_accepted', 'draft_acceptance_rate')
     result = {key: _median([run.get(key) for run in runs]) for key in keys}
     result['runs'] = len(runs)
     for key in ('prompt_n', 'cache_n', 'predicted_n'):
@@ -2603,7 +2640,8 @@ COMPARE_METRICS = ('prefill_tokens_per_second', 'decode_tokens_per_second',
                    'prompt_ms', 'predicted_ms', 'ttft_ms', 'inter_token_ms',
                    'e2e_ms', 'wall_ms', 'peak_worker_rss_bytes',
                    'peak_worker_physical_footprint_bytes', 'peak_memory_pressure_level',
-                   'swap_delta_bytes', 'expert_bytes_per_generated_token', 'cache_n')
+                   'swap_delta_bytes', 'expert_bytes_per_generated_token', 'cache_n',
+                   'draft_acceptance_rate')
 
 
 def load_experiment_report(path):

@@ -6,12 +6,45 @@
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    ml.get_key(LLM_KV_LOGIT_SCALE, hparams.f_logit_scale, false);
+    ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
+    ml.get_key(LLM_KV_DFLASH_BLOCK_SIZE, hparams.dflash_block_size, false);
+    ml.get_key(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size, false);
+    ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE, hparams.dflash_conv_group_size, false);
+    ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK, hparams.dflash_selector_rank, false);
+    ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K, hparams.dflash_selector_top_k, false);
+    ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
 
     // drafts for M-RoPE targets carry degenerate sections [n_rot/2, 0, 0, 0]
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
 
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
         throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
+    }
+    // Looping targets identify extraction points by visit count, which cannot
+    // be inferred from the physical target layer alone (Inkling repeats layers).
+    std::vector<int32_t> target_visits;
+    if (ml.get_arr(LLM_KV_TARGET_VISITS, target_visits, false)) {
+        if (target_visits.size() != target_layer_ids.size()) {
+            throw std::runtime_error("DFlash target_visits must match target_layers length");
+        }
+        for (size_t i = 0; i < target_visits.size(); ++i) {
+            if (target_visits[i] <= 0 || (i > 0 && target_visits[i] <= target_visits[i - 1])) {
+                throw std::runtime_error("DFlash target_visits must be positive and strictly increasing");
+            }
+        }
+        // Inkling visit IDs index the state after that many loop visits.  The
+        // loop graph exposes that state at the same logical slot; preserve the
+        // IDs directly (they are not one-based physical layer IDs).
+        for (size_t i = 0; i + 1 < target_visits.size(); ++i) {
+            target_layer_ids[i] = target_visits[i];
+        }
+        // The final visit address equals the target's layer count and denotes
+        // its normalized final state (one slot beyond the last layer input).
+        target_layer_ids.back() = target_visits.back();
+        if (target_layer_ids.size() < 2) {
+            throw std::runtime_error("DFlash target_visits must include layer inputs and a final state");
+        }
     }
 
     hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
@@ -38,6 +71,42 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
 
     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
+
+    if (ml->get_tensor_meta("selector_hidden.weight")) {
+        const int64_t rank = hparams.dflash_selector_rank;
+        const int64_t top_k = hparams.dflash_selector_top_k;
+        const auto * predecessor_meta = ml->get_tensor_meta("selector_predecessor_codebook.weight");
+        const auto * successor_meta = ml->get_tensor_meta("selector_successor_codebook.weight");
+        if (rank <= 0 || top_k <= 0 || top_k > n_vocab || hparams.dflash_block_size <= 0 ||
+                hparams.dflash_conv_kernel_size <= 0 || hparams.dflash_conv_group_size <= 0 ||
+                !predecessor_meta || !successor_meta || predecessor_meta->ne[0] != rank ||
+                successor_meta->ne[0] != rank || predecessor_meta->ne[1] < n_vocab ||
+                predecessor_meta->ne[1] != successor_meta->ne[1]) {
+            throw std::runtime_error("DFlash2 model is missing convolution or selector metadata");
+        }
+        if (n_embd < top_k * (top_k + 1)) {
+            throw std::runtime_error("DFlash2 hidden size is too small for the selector lattice");
+        }
+        if (n_embd % hparams.dflash_conv_group_size != 0) {
+            throw std::runtime_error("DFlash hidden size must be divisible by conv_group_size");
+        }
+        // Inkling's codebooks retain the target's padded vocabulary rows even
+        // when its tokenizer donor GGUF contains only valid token strings.
+        const int64_t selector_vocab = predecessor_meta->ne[1];
+        dflash_selector_prev = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV, "weight"), { rank, selector_vocab }, 0);
+        dflash_selector_next = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT, "weight"), { rank, selector_vocab }, 0);
+        dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
+        tok_norm = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), { n_embd }, TENSOR_NOT_REQUIRED);
+        const int64_t kernel = hparams.dflash_conv_kernel_size;
+        const int64_t projected = 2 * kernel * (n_embd / hparams.dflash_conv_group_size);
+        for (int i = 0; i < n_layer; ++i) {
+            auto & layer = layers[i];
+            layer.dflash_attn_conv_base = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
+            layer.dflash_attn_conv_proj = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_PROJ, "weight", i), { n_embd, projected }, 0);
+            layer.dflash_ffn_conv_base = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
+            layer.dflash_ffn_conv_proj = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ, "weight", i), { n_embd, projected }, 0);
+        }
+    }
 
     // DSpark = DFlash + a semi-autoregressive Markov head and Confidence head
     //
@@ -78,6 +147,105 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff, n_embd }, 0);
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff }, 0);
     }
+}
+
+// DFlash2 grouped causal convolution. Each token predicts two sets of kernel
+// coefficients; the learned base filters supply the static part.
+static ggml_tensor * build_dflash2_conv(llm_graph_context & g, ggml_tensor * hidden,
+        ggml_tensor * dynamic, ggml_tensor * base, int side) {
+    const auto & hp = g.hparams;
+    const int64_t hidden_size = hidden->ne[0];
+    const int64_t n_tokens = hidden->ne[1];
+    const int64_t n_blocks = g.ubatch.n_seqs_unq;
+    const int64_t kernel = hp.dflash_conv_kernel_size;
+    const int64_t group_size = hp.dflash_conv_group_size;
+    const int64_t n_groups = hidden_size / group_size;
+    GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0 && dynamic && base && side >= 0 && side < 2);
+    const int64_t block_size = n_tokens / n_blocks;
+    ggml_context * ctx = g.ctx0;
+    if (!ggml_is_contiguous(hidden)) hidden = ggml_cont_2d(ctx, hidden, hidden_size, n_tokens);
+    if (!ggml_is_contiguous(dynamic)) dynamic = ggml_cont_2d(ctx, dynamic, dynamic->ne[0], n_tokens);
+    ggml_tensor * blocks = ggml_reshape_3d(ctx, hidden, hidden_size, block_size, n_blocks);
+    ggml_tensor * coeffs = ggml_reshape_4d(ctx, dynamic, n_groups, kernel, 2, n_tokens);
+    ggml_tensor * coeff_side = ggml_view_3d(ctx, coeffs, n_groups, kernel, n_tokens,
+            coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
+    ggml_tensor * coeff_all = ggml_reshape_4d(ctx, ggml_cont(ctx, coeff_side), 1, n_groups, kernel, n_tokens);
+    coeff_all = ggml_repeat_4d(ctx, coeff_all, group_size, n_groups, kernel, n_tokens);
+    ggml_tensor * base_side = ggml_reshape_4d(ctx,
+            ggml_view_1d(ctx, base, hidden_size * kernel, side * base->nb[2]), group_size, n_groups, kernel, 1);
+    ggml_tensor * weights = ggml_add(ctx, coeff_all, base_side);
+    ggml_tensor * result = nullptr;
+    const int64_t n_taps = std::min(kernel, block_size);
+    for (int64_t tap = 0; tap < n_taps; ++tap) {
+        ggml_tensor * values = blocks;
+        if (tap > 0) {
+            ggml_tensor * previous = ggml_view_3d(ctx, blocks, hidden_size, block_size - tap, n_blocks,
+                    blocks->nb[1], blocks->nb[2], 0);
+            values = ggml_pad_ext(ctx, previous, 0, 0, tap, 0, 0, 0, 0, 0);
+        }
+        values = ggml_reshape_2d(ctx, values, hidden_size, n_tokens);
+        ggml_tensor * weight = ggml_reshape_2d(ctx,
+                ggml_cont(ctx, ggml_view_4d(ctx, weights, group_size, n_groups, 1, n_tokens,
+                        weights->nb[1], weights->nb[2], weights->nb[3], tap * weights->nb[2])), hidden_size, n_tokens);
+        ggml_tensor * term = ggml_mul(ctx, weight, values);
+        result = result ? ggml_add(ctx, result, term) : term;
+    }
+    return result;
+}
+
+static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
+    ggml_context * ctx = g.ctx0;
+    const int64_t n_tokens = g.n_tokens;
+    const int64_t n_embd = g.n_embd;
+    const int64_t top_k = g.hparams.dflash_selector_top_k;
+    const int64_t rank = g.hparams.dflash_selector_rank;
+    const int64_t n_blocks = g.ubatch.n_seqs_unq;
+    GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0 && g.res->t_logits->ne[1] == n_tokens);
+    if (!tokens) return;
+    const int64_t tokens_per_block = n_tokens / n_blocks;
+    const int64_t block_size = std::min<int64_t>(tokens_per_block, g.hparams.dflash_block_size);
+    const int64_t row_used = top_k + top_k * top_k;
+    ggml_tensor * candidates = ggml_top_k(ctx, g.res->t_logits, top_k);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx, g.res->t_logits, 1, g.res->t_logits->ne[0], n_tokens);
+    ggml_tensor * unary = ggml_reshape_2d(ctx, ggml_get_rows(ctx, logits_rows, candidates), top_k, n_tokens);
+    ggml_tensor * gate = g.build_lora_mm(model.dflash_selector_hidden, g.res->t_embd);
+    ggml_tensor * cand_blk = ggml_reshape_3d(ctx, candidates, top_k, tokens_per_block, n_blocks);
+    ggml_tensor * unary_blk = ggml_reshape_3d(ctx, unary, top_k, tokens_per_block, n_blocks);
+    ggml_tensor * gate_blk = ggml_reshape_3d(ctx, gate, rank, tokens_per_block, n_blocks);
+    auto score_run = [&](int64_t beg, int64_t count, ggml_tensor * pred_ids) {
+        ggml_tensor * cand_run = ggml_cont(ctx, ggml_view_3d(ctx, cand_blk, top_k, count, n_blocks, cand_blk->nb[1], cand_blk->nb[2], beg * cand_blk->nb[1]));
+        ggml_tensor * unary_run = ggml_cont(ctx, ggml_view_3d(ctx, unary_blk, top_k, count, n_blocks, unary_blk->nb[1], unary_blk->nb[2], beg * unary_blk->nb[1]));
+        ggml_tensor * gate_run = ggml_cont(ctx, ggml_view_3d(ctx, gate_blk, rank, count, n_blocks, gate_blk->nb[1], gate_blk->nb[2], beg * gate_blk->nb[1]));
+        const int64_t n_pred = pred_ids->ne[0] / (count * n_blocks);
+        ggml_tensor * successor = ggml_reshape_4d(ctx, ggml_get_rows(ctx, model.dflash_selector_next, ggml_reshape_1d(ctx, cand_run, top_k * count * n_blocks)), rank, top_k, count, n_blocks);
+        ggml_tensor * predecessor = ggml_reshape_4d(ctx, ggml_get_rows(ctx, model.dflash_selector_prev, pred_ids), rank, n_pred, count, n_blocks);
+        ggml_tensor * gate_bcast = ggml_reshape_4d(ctx, gate_run, rank, 1, count, n_blocks);
+        ggml_tensor * cond = ggml_mul(ctx, predecessor, ggml_repeat(ctx, gate_bcast, predecessor));
+        ggml_tensor * score = ggml_mul_mat(ctx, successor, cond);
+        if (n_pred == 1) score = ggml_repeat_4d(ctx, score, top_k, top_k, count, n_blocks);
+        ggml_tensor * unary_bcast = ggml_reshape_4d(ctx, unary_run, top_k, 1, count, n_blocks);
+        score = ggml_add(ctx, score, ggml_repeat(ctx, unary_bcast, score));
+        if (g.hparams.dflash_softcap_post && g.hparams.f_final_logit_softcapping > 0.0f) {
+            const float cap = g.hparams.f_final_logit_softcapping;
+            score = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, score, 1.0f / cap)), cap);
+        }
+        ggml_tensor * row = ggml_concat(ctx, ggml_cast(ctx, cand_run, GGML_TYPE_F32),
+                ggml_reshape_3d(ctx, score, top_k * top_k, count, n_blocks), 0);
+        return ggml_pad(ctx, row, n_embd - row_used, 0, 0, 0);
+    };
+    ggml_tensor * packed = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
+    if (block_size > 1) {
+        ggml_tensor * anchors = ggml_cont_1d(ctx, ggml_view_2d(ctx, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0], 0), n_blocks);
+        packed = ggml_concat(ctx, packed, score_run(1, 1, anchors), 1);
+    }
+    if (block_size > 2) {
+        ggml_tensor * prev = ggml_reshape_1d(ctx, ggml_cont(ctx, ggml_view_3d(ctx, cand_blk, top_k, block_size - 2, n_blocks, cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])), top_k * (block_size - 2) * n_blocks);
+        packed = ggml_concat(ctx, packed, score_run(2, block_size - 2, prev), 1);
+    }
+    packed = ggml_reshape_2d(ctx, packed, n_embd, block_size * n_blocks);
+    // Publish the packed selector lattice through the speculative nextn slot.
+    g.res->t_h_nextn = packed;
+    ggml_build_forward_expand(g.gf, packed);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {
@@ -298,12 +466,16 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     // tok_embd from the target model (shared via ctx_other)
     auto * tok_embd = model.tok_embd;
+    auto * tok_norm = model.tok_norm;
     if (tok_embd == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
 
         GGML_ASSERT(model_other->tok_embd != nullptr && "DFlash decoder requires the target model's token embeddings");
         tok_embd = model_other->tok_embd;
+        if (tok_norm == nullptr) {
+            tok_norm = model_other->tok_norm;
+        }
     }
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
@@ -314,6 +486,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     ggml_tensor * inp_tokens = inp->tokens;
 
     ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    if (tok_norm) {
+        inpL = build_norm(inpL, tok_norm, nullptr, LLM_NORM_RMS, -1);
+    }
     cb(inpL, "inp_noise_embd", -1);
 
     res->add_input(std::move(inp));
@@ -323,6 +498,11 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
         ggml_tensor * noise_norm = build_norm(inpL, layer.attn_norm, NULL, LLM_NORM_RMS, il);
         cb(noise_norm, "noise_norm", il);
+        ggml_tensor * attn_dynamic = nullptr;
+        if (layer.dflash_attn_conv_proj) {
+            attn_dynamic = build_lora_mm(layer.dflash_attn_conv_proj, noise_norm);
+            noise_norm = build_dflash2_conv(*this, noise_norm, attn_dynamic, layer.dflash_attn_conv_base, 0);
+        }
 
         ggml_tensor * Qcur = build_lora_mm(layer.wq, noise_norm);
         ggml_tensor * Kcur = build_lora_mm(layer.wk, noise_norm);
@@ -346,11 +526,21 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             ? build_attn(inp_attn_iswa, layer.wo, NULL, NULL, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il)
             : build_attn(inp_attn,      layer.wo, NULL, NULL, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
 
+        if (attn_dynamic) {
+            cur = build_dflash2_conv(*this, cur, attn_dynamic, layer.dflash_attn_conv_base, 1);
+        }
+
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
         cb(ffn_inp, "ffn_inp", il);
 
         cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
+
+        ggml_tensor * ffn_dynamic = nullptr;
+        if (layer.dflash_ffn_conv_proj) {
+            ffn_dynamic = build_lora_mm(layer.dflash_ffn_conv_proj, cur);
+            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 0);
+        }
 
         cur = build_ffn(cur,
                 layer.ffn_up,   NULL, NULL,
@@ -359,6 +549,10 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
+
+        if (ffn_dynamic) {
+            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 1);
+        }
 
         cur = ggml_add(ctx0, cur, ffn_inp);
         cb(cur, "l_out", il);
@@ -382,6 +576,18 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     cur = build_lora_mm(output, cur);
     cb(cur, "result_output", -1);
+    if (model.dflash_selector_hidden) {
+        if (cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+            cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+        }
+        if (hparams.f_logit_scale != 0.0f) {
+            cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
+        }
+        if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_softcap_post) {
+            const float cap = hparams.f_final_logit_softcapping;
+            cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f / cap)), cap);
+        }
+    }
     res->t_logits = cur;
 
     ggml_build_forward_expand(gf, cur);
@@ -389,5 +595,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     // DSpark: bias the draft logits with the Markov head
     if (model.dspark_markov_w1) {
         build_dspark_markov_head(*this, model, inp_tokens);
+    }
+    if (model.dflash_selector_hidden) {
+        build_dflash2_selector(*this, model, inp_tokens);
     }
 }

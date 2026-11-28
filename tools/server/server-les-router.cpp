@@ -5,8 +5,10 @@
 #include "moeshift-chat-page.h"
 
 #include <cpp-httplib/httplib.h>
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <cctype>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
@@ -121,7 +123,7 @@ struct les_worker {
                 }
             } else {
                 args.push_back("--" + item.key());
-                args.push_back(item.key() == "model" || item.key() == "moe-experts"
+                args.push_back(item.key() == "model" || item.key() == "moe-experts" || item.key() == "spec-draft-model"
                         ? resolve_path(base, item.value()) : scalar(item.value()));
             }
         }
@@ -251,6 +253,38 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         check_keys(env, allowed_env);
         resolve_path(base, args.at("model"));
         if (args.contains("moe-experts")) resolve_path(base, args.at("moe-experts"));
+        const bool any_dflash = args.contains("spec-type") || args.contains("spec-draft-model") ||
+                                args.contains("spec-draft-n-max") || args.contains("spec-draft-n-min") ||
+                                args.contains("spec-draft-ngl") || args.contains("spec-draft-type-k") ||
+                                args.contains("spec-draft-type-v");
+        if (any_dflash) {
+            require(args.contains("spec-type") && args.contains("spec-draft-model"),
+                    "DFlash2 requires spec-type and spec-draft-model");
+            require(scalar(args.at("spec-type")) == "draft-dflash2",
+                    "MoEShift only supports spec-type draft-dflash2");
+            require(args.contains("moe-experts"),
+                    "DFlash2 requires an Inkling SSD profile with moe-experts");
+            resolve_path(base, args.at("spec-draft-model"));
+            auto parse_nonnegative = [&](const char * key, int fallback) {
+                if (!args.contains(key)) return fallback;
+                const auto value = scalar(args.at(key));
+                int parsed = -1;
+                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+                require(error == std::errc() && end == value.data() + value.size() && parsed >= 0,
+                        std::string(key) + " must be a nonnegative integer");
+                return parsed;
+            };
+            const int n_max = parse_nonnegative("spec-draft-n-max", 3);
+            const int n_min = parse_nonnegative("spec-draft-n-min", 0);
+            require(n_max > 0 && n_min <= n_max,
+                    "DFlash2 requires spec-draft-n-max > 0 and spec-draft-n-min <= spec-draft-n-max");
+            if (args.contains("spec-draft-ngl")) {
+                const auto value = scalar(args.at("spec-draft-ngl"));
+                require(value == "all" || value == "auto" || value == "-1" || value == "-2" ||
+                        (value.size() && std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isdigit(c); })),
+                        "spec-draft-ngl must be all, auto, or a nonnegative integer");
+            }
+        }
         if (!args.contains("moe-experts")) {
             for (const auto & key : {"moe-prefill-bank", "moe-decode-bank", "prefill-max-tokens"}) {
                 require(!args.contains(key), std::string(key) + " requires moe-experts");

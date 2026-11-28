@@ -1,6 +1,7 @@
 #include "speculative.h"
 
 #include "common.h"
+#include "dflash2-selector.h"
 #include "ggml.h"
 #include "llama.h"
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_pre_norm / llama_get_embeddings_pre_norm_ith (used by MTP)
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <iomanip>
 #include <map>
@@ -27,6 +29,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
+    {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"ngram-simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -861,6 +864,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         n_embd_tgt    = llama_model_n_embd(model_tgt);
         n_embd_dec    = llama_model_n_embd(model_dft);
         n_embd_enc    = (int32_t) target_layer_ids_n * n_embd_tgt;
+        if (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            const int32_t n_target_layers = llama_model_n_layer(model_tgt);
+            if (target_layer_ids_n < 2 || target_layer_ids[target_layer_ids_n - 1] != n_target_layers) {
+                throw std::runtime_error("draft-dflash2 target_visits must end at the target's final-state slot");
+            }
+            for (uint32_t i = 0; i + 1 < target_layer_ids_n; ++i) {
+                if (target_layer_ids[i] <= 0 || target_layer_ids[i] >= n_target_layers ||
+                        (i > 0 && target_layer_ids[i] <= target_layer_ids[i - 1])) {
+                    throw std::runtime_error("draft-dflash2 target_visits must be increasing valid loop-state slots");
+                }
+            }
+        }
 
         // read the trained block size from the dflash.block_size metadata key
         block_size = 16;
@@ -1168,6 +1183,69 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     bool need_embd() const override {
         return false;
+    }
+};
+
+// DFlash2's selector predicts a top-k vocabulary lattice and pairwise
+// transition scores.  Draft tokens must be walked through that lattice; the
+// decoder logits are intentionally not used here.
+struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
+    int32_t selector_top_k = 0;
+
+    common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+        char value[32] = {};
+        if (llama_model_meta_val_str(llama_get_model(this->params.ctx_dft), "dflash.selector_top_k", value, sizeof(value)) < 0) {
+            throw std::runtime_error("draft-dflash2 requires dflash.selector_top_k metadata");
+        }
+        selector_top_k = std::atoi(value);
+        if (selector_top_k <= 0 || selector_top_k * (selector_top_k + 1) > n_embd_dec) {
+            throw std::runtime_error("draft-dflash2 has invalid selector dimensions");
+        }
+        // The graph publishes the packed selector rows through the nextn
+        // output accessor.  This path does not need logits.
+        llama_set_embeddings_pre_norm(this->params.ctx_dft, true, true);
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        common_batch_clear(batch);
+        std::vector<int32_t> begins(n_seq, -1);
+        std::vector<int32_t> counts(n_seq, 0);
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) continue;
+            // dp.n_max is the per-request budget (what still fits in the context),
+            // params.n_max the configured one; the trained block bounds both.
+            const int32_t n_max = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+            const int32_t n_draft = std::min(n_max, block_size - 1);
+            if (n_draft <= 0) continue;
+            const int32_t n_tokens = n_draft + 1;
+            begins[seq_id] = batch.n_tokens;
+            counts[seq_id] = n_tokens;
+            for (int32_t i = 0; i < n_tokens; ++i) {
+                common_batch_add(batch, i == 0 ? dp.id_last : mask_token_id,
+                        (llama_pos) dp.n_past + i, {seq_id}, true);
+            }
+        }
+        if (batch.n_tokens == 0) return;
+        if (llama_decode(params.ctx_dft, batch) != 0) {
+            LOG_WRN("%s: llama_decode returned an error\n", __func__);
+            return;
+        }
+        const float * lattice = llama_get_embeddings_nextn(params.ctx_dft);
+        GGML_ASSERT(lattice && "DFlash2 selector lattice is missing");
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (begins[seq_id] < 0) continue;
+            auto & dp = dparams[seq_id];
+            auto & result = *dp.result;
+            int32_t predecessor = 0;
+            for (int32_t i = 1; i < counts[seq_id]; ++i) {
+                const float * row = lattice + (size_t)(begins[seq_id] + i) * n_embd_dec;
+                if (!common_dflash2_selector_step(row, selector_top_k, predecessor, params.p_min)) break;
+                result.push_back((llama_token) row[predecessor]);
+            }
+            if (result.size() < (size_t) params.n_min) result.clear();
+        }
     }
 };
 
@@ -2040,6 +2118,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:     return "draft-mtp";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:  return "draft-dspark";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2: return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram-map-k4v";
@@ -2094,6 +2173,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
@@ -2134,6 +2214,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_draft_mtp    = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP))    && params.draft.ctx_dft != nullptr;
         bool has_draft_dflash = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) && params.draft.ctx_dft != nullptr;
         bool has_draft_dspark = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) && params.draft.ctx_dft != nullptr;
+        bool has_draft_dflash2 = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)) && params.draft.ctx_dft != nullptr;
+
+        const uint32_t dflash_configs = enabled_configs & ((1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) |
+                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2));
+        if (dflash_configs && (dflash_configs & (dflash_configs - 1))) {
+            throw std::runtime_error("draft-dflash, draft-dspark and draft-dflash2 cannot be combined");
+        }
 
 
 
@@ -2144,7 +2231,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_ngram_mod     = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 11);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 12);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -2171,7 +2258,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 has_draft_simple = false;
             }
         } else if (has_draft_model_path && !has_draft_mtp && !has_draft_eagle3 &&
-                   !has_draft_dflash && !has_draft_dspark) {
+                   !has_draft_dflash && !has_draft_dspark && !has_draft_dflash2) {
             LOG_WRN("%s: draft model is specified but 'draft' speculative type is not explicitly enabled - enabling it\n", __func__);
             has_draft_simple = true;
         }
@@ -2190,6 +2277,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
         if (has_draft_dspark) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params));
+        }
+        if (has_draft_dflash2) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, params));
         }
     }
 
@@ -2218,6 +2308,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(
                         config.params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_dflash2>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {

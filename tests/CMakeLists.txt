@@ -236,6 +236,10 @@ set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-downlo
 
 llama_build_and_test(test-arg-parser.cpp)
 
+add_executable(test-speculative-dflash2 test-speculative-dflash2.cpp)
+target_link_libraries(test-speculative-dflash2 PRIVATE llama-common)
+llama_test(test-speculative-dflash2)
+
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
   llama_build_and_test(test-opt.cpp)

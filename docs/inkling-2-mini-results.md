@@ -73,6 +73,53 @@ normal pressure. At 64 Ki the runtime read 585 GB of expert data through the pre
 staging path — that figure is **runtime read traffic**, served mostly from the
 macOS file cache, not physical SSD traffic.
 
+## Inkling DFlash2 smoke comparison
+
+One-run comparisons used the same 256-token prompt for target-only and DFlash2,
+with the Unsloth UD-Q4_K_XL Inkling target, SSD experts, and a BF16 DFlash2 draft
+on the 18 GB M3 Pro. Both arms used `prefill-max-tokens=256`; a value of 3072
+caused a Metal out-of-memory failure with DFlash2 enabled. Drafting used
+`n-max=7`. Memory pressure stayed normal.
+
+| Generated | Path | Prefill tok/s | Decode tok/s | Wall time | Peak worker footprint | Draft acceptance |
+|---:|---|---:|---:|---:|---:|---:|
+| 16 | Target only | 54.74 | 5.03 | 7.86 s | 7.53 GB | — |
+| 16 | DFlash2 | 37.32 | 4.99 | 10.07 s | 6.08 GB | 13/13 (100%) |
+| 128 | Target only | 55.38 | 6.67 | 23.81 s | 7.86 GB | — |
+| 128 | DFlash2 | 36.76 | 5.10 | 32.09 s | 6.14 GB | 111/111 (100%) |
+
+These are smoke measurements, not a statistically conclusive benchmark: each
+arm ran once. DFlash2 reduced measured peak footprint and had high draft
+acceptance, but decode throughput and total wall time were worse in both pairs.
+They show no measured speedup and do not support enabling DFlash2 by default.
+Use the same `prefill-max-tokens` value in both arms of future comparisons.
+
+### Why speculation does not pay off in this profile
+
+The loss is in the target's expert streaming, not in the draft. Decode keeps a
+per-layer expert window that is sized at model load (`llama_model::moe_decode_window()`)
+and used only when a forward pass carries a single row
+(`window_max_rows = 1` in `src/llama-moe-slot.cpp`). The same bound decides
+`moe_decode_phase` for the graph (`src/llama-context.cpp`), so a verification
+batch of `n-max + 1` rows builds the prefill expert tensors instead of the
+per-layer decode views, clears the per-layer expert mapping on every forward, and
+drops the window-only lookahead prefetch. Every step therefore reads the union of
+the experts of all drafted positions from the SSD without reuse between steps.
+That union grows with the draft length and exceeds the window (a few slots above
+`n_expert_used` per layer) after one or two extra rows, and a window wide enough
+for `n-max + 1` rows would need several times the expert memory this profile
+exists to avoid.
+
+The measured cost matches: in the 128-token pair, 111 accepted drafts over 16
+steps means about 7.9 tokens per target step, and the DFlash2 arm's decode time
+corresponds to roughly ten times the cost of a single-token step — about 1.3
+times the cost per token, before the extra draft work. On top of that, with a
+draft attached every prefill ubatch also runs the draft encoder and its KV
+injection (`process()` in `common/speculative.cpp`), which is where the prefill
+loss comes from. The runtime's `[fw]` diagnostics (`LLAMA_MOE_QUIET=1`) print
+rows, expert union and read MiB per forward, which is the direct way to confirm
+the union growth on another machine.
+
 ### Observations
 
 - Decode is stable around 4.8–5.0 tok/s from a few hundred to 8 Ki tokens, then

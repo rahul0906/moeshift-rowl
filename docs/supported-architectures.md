@@ -63,7 +63,7 @@ media, speech and embedding models has not been tested.
 | Speech synthesis | `llama-tts-server`, `llama-tts` | VoxCPM2 for the TTS server; matching speech models for each tool |
 | Embeddings / text encoding | `llama-embedding` | Encoder architectures listed below; also usable through the library API |
 | Diffusion text generation | `llama-diffusion` | `dream`, `llada`, `llada-moe` |
-| Draft-model execution | Library API and speculative examples | `dflash`; not available through the MoEShift server |
+| Draft-model execution | MoEShift server and library API | Inkling DFlash2 was exercised with the Unsloth UD-Q4_K_XL target and a real draft GGUF. The smoke measurements showed no decode speedup; see [measured results](inkling-2-mini-results.md). |
 | Audio decoding component | Library API / audio tools | `wavtokenizer-dec`; not a standalone chat model |
 
 Encoder architectures: `bert`, `modern-bert`, `nomic-bert`, `nomic-bert-moe`,

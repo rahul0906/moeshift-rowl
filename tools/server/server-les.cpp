@@ -9,6 +9,7 @@
 
 #include "arg.h"
 #include "common.h"
+#include "speculative.h"
 #include "log.h"
 #include "llama.h"
 #include "gguf.h"
@@ -158,7 +159,6 @@ int main(int argc, char ** argv) {
         setenv("LLAMA_MOE_F_NOCACHE", "0", 1);
     }
 
-    params.speculative = {};
     const bool streaming_experts = !params.moe_experts.empty();
 #ifdef LLAMA_LES_METAL_KEEPALIVE
     std::unique_ptr<gpu_keepalive> keepalive;
@@ -168,9 +168,17 @@ int main(int argc, char ** argv) {
         std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(
             gguf_init_from_file(params.model.path.c_str(), {true, nullptr}), gguf_free);
         const auto key = metadata ? gguf_find_key(metadata.get(), "general.architecture") : -1;
+        const auto arch = key >= 0 && gguf_get_kv_type(metadata.get(), key) == GGUF_TYPE_STRING
+                ? llm_arch_from_string(gguf_get_val_str(metadata.get(), key)) : LLM_ARCH_UNKNOWN;
+        const bool dflash2 = common_speculative_type_name_str(params.speculative.types).find("draft-dflash2")
+                != std::string::npos;
         if (key < 0 || gguf_get_kv_type(metadata.get(), key) != GGUF_TYPE_STRING ||
-                !llm_arch_supports_les(llm_arch_from_string(gguf_get_val_str(metadata.get(), key)))) {
-            std::cerr << "moeshift: moe-experts requires a qwen4exp, qwen35moe or inkling2_loop GGUF model\n";
+                !llm_arch_supports_les(arch) || (dflash2 && arch != LLM_ARCH_INKLING2_LOOP)) {
+            if (dflash2) {
+                std::cerr << "moeshift: DFlash2 requires an inkling2_loop target GGUF model\n";
+            } else {
+                std::cerr << "moeshift: moe-experts requires a qwen4exp, qwen35moe or inkling2_loop GGUF model\n";
+            }
             return 1;
         }
 #ifndef LLAMA_LES_METAL_KEEPALIVE

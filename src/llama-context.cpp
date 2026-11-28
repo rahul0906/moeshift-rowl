@@ -71,8 +71,8 @@ llama_context::llama_context(
     cparams.warmup           = false;
     cparams.n_expert_used    = 0;
 
-    cparams.embeddings_layer_inp.resize(hparams.n_layer, false);
-    embd_layer_inp.resize(hparams.n_layer);
+    cparams.embeddings_layer_inp.resize(hparams.n_layer + 1, false);
+    embd_layer_inp.resize(hparams.n_layer + 1);
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
     cparams.rope_freq_base   = params.rope_freq_base  == 0.0f ? hparams.rope_freq_base_train  : params.rope_freq_base;
@@ -1148,7 +1148,9 @@ void llama_context::set_embeddings_pre_norm(bool value, bool masked) {
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
-    GGML_ASSERT(lid < model.hparams.n_layer);
+    GGML_ASSERT(lid <= model.hparams.n_layer);
+    GGML_ASSERT(lid < LLAMA_MAX_LAYERS || lid < model.hparams.n_layer);
+    GGML_ASSERT(lid < model.hparams.n_layer || model.arch == LLM_ARCH_INKLING2_LOOP);
 
     cparams.embeddings_layer_inp[lid] = enable;
 
@@ -1699,7 +1701,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
 
     auto * t_logits        = res->get_logits();
     auto * t_embd          = res->get_embd_pooled() ? res->get_embd_pooled() : res->get_embd();
-    auto * t_h_pre_norm    = cparams.embeddings_pre_norm ? res->get_h_pre_norm() : nullptr;
+    auto * t_h_pre_norm    = cparams.embeddings_pre_norm ? (res->get_h_nextn() ? res->get_h_nextn() : res->get_h_pre_norm()) : nullptr;
 
     // extract logits
     if (logits.data && t_logits) {
@@ -2141,7 +2143,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 t_embd = res->get_inp_embd();
             }
         }
-        auto * t_h_pre_norm    = cparams.embeddings_pre_norm ? res->get_h_pre_norm()  : nullptr;
+        auto * t_h_pre_norm    = cparams.embeddings_pre_norm ? (res->get_h_nextn() ? res->get_h_nextn() : res->get_h_pre_norm()) : nullptr;
 
         if (t_embd && res->get_embd_pooled()) {
             t_embd = res->get_embd_pooled();
@@ -4029,6 +4031,12 @@ void llama_set_embeddings_pre_norm(llama_context * ctx, bool value, bool masked)
 }
 
 float * llama_get_embeddings_pre_norm(llama_context * ctx) {
+    ctx->synchronize();
+
+    return ctx->get_embeddings_pre_norm();
+}
+
+float * llama_get_embeddings_nextn(llama_context * ctx) {
     ctx->synchronize();
 
     return ctx->get_embeddings_pre_norm();

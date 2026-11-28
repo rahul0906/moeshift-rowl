@@ -141,6 +141,12 @@ struct llama_hparams {
     float f_attn_logit_softcapping   = 50.0f;
     float f_router_logit_softcapping = 30.0f;
     float f_final_logit_softcapping  = 30.0f;
+    uint32_t dflash_block_size = 0;
+    uint32_t dflash_conv_kernel_size = 0;
+    uint32_t dflash_conv_group_size = 0;
+    uint32_t dflash_selector_rank = 0;
+    uint32_t dflash_selector_top_k = 0;
+    bool dflash_softcap_post = false;
 
     // for RWKV
     uint32_t rescale_every_n_layers = 0;
