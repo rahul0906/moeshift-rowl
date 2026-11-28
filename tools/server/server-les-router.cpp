@@ -2,6 +2,7 @@
 #include "server-update.h"
 #include "moeshift-version.h"
 #include "server-models.h"
+#include "moeshift-chat-page.h"
 
 #include <cpp-httplib/httplib.h>
 #include <cerrno>
@@ -350,6 +351,12 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
         les_worker worker;
         server_http_context http;
         require(http.init(params), "HTTP initialization failed");
+        http.get("/", [](const server_http_req &) {
+            auto res = std::make_unique<server_http_res>();
+            res->content_type = "text/html; charset=utf-8";
+            res->data.assign(moeshift_chat_page.data(), moeshift_chat_page.size());
+            return res;
+        });
         http.get("/health", [](const server_http_req &) {
             return reply(200, {{"status", "ok"}});
         });
@@ -398,19 +405,23 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
         http.post("/tokenize", infer);
         require(http.start(), "HTTP startup failed");
         http.is_ready.store(true);
+        const auto display_address = params.hostname == "::1"
+                ? string_format("%s://[%s]:%d", http.is_ssl ? "https" : "http", params.hostname.c_str(), http.port)
+                : http.listening_address;
         std::cerr << "moeshift: version " << MOESHIFT_VERSION << '\n';
         if (isatty(STDERR_FILENO)) {
             const char * term = std::getenv("TERM");
             const bool color = !std::getenv("NO_COLOR") && (!term || std::strcmp(term, "dumb") != 0);
             std::cerr << "\n" << (color ? "\033[1;32m" : "") << "✓  MoEShift is ready!"
                       << (color ? "\033[0m" : "") << "\n\n"
-                      << "   Local API   " << http.listening_address << "/v1\n";
+                      << "   Local chat  " << display_address << "/\n"
+                      << "   Local API   " << display_address << "/v1\n";
             for (const auto & alias : aliases) std::cerr << "   Model       " << alias << '\n';
             std::cerr << "\n   Press Ctrl-C to stop.\n\n";
         } else {
             std::cerr << "moeshift: Ready. Listening on " << http.listening_address << "/v1 with";
             for (const auto & alias : aliases) std::cerr << " " << alias;
-            std::cerr << "\n";
+            std::cerr << "\nmoeshift: Local chat at " << display_address << "/\n";
         }
         moeshift_update::checker updates(config.value("check-updates", true));
         while (!stop_requested) { std::this_thread::sleep_for(100ms); }

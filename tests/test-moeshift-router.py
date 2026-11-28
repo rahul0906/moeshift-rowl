@@ -154,6 +154,15 @@ class RouterFixture(unittest.TestCase):
         finally:
             conn.close()
 
+    def request_raw(self, method, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.request(method, path)
+            response = conn.getresponse()
+            return response.status, response.getheader("Content-Type", ""), response.read()
+        finally:
+            conn.close()
+
     def infer(self, name, path="/v1/chat/completions"):
         status, body = self.request("POST", path, {"model": name, "messages": []})
         self.assertEqual(status, 200, body)
@@ -161,6 +170,16 @@ class RouterFixture(unittest.TestCase):
 
 
 class RouterTest(RouterFixture):
+    def test_chat_page_served_without_loading_worker(self):
+        self.assertFalse(self.events.exists(), "Models must load lazily")
+        status, content_type, body = self.request_raw("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertTrue(content_type.startswith("text/html"), content_type)
+        self.assertIn(b"<title>MoEShift</title>", body)
+        self.assertIn(b"/v1/models", body)
+        self.assertIn(b"/v1/chat/completions", body)
+        self.assertFalse(self.events.exists(), "Serving the chat page must not load a model")
+
     def test_runtime_environment_cannot_override_profile(self):
         worker = self.infer("a")
         for key in ("LLAMA_LES_DECODE_BANK", "LLAMA_KV_GROW", "LLAMA_GRAPH_REUSE_DISABLE",

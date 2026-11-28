@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>MoEShift</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f4f6f8;
+      --white: #fff;
+      --ink: #18232f;
+      --muted: #6c7b89;
+      --line: #dce3e9;
+      --blue: #1557a0;
+      --blue-dark: #10477f;
+      --blue-pale: #e8f1fa;
+      --shadow: 0 10px 32px rgba(25, 47, 69, .08);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; background: var(--paper); color: var(--ink); }
+    button, textarea, select { font: inherit; }
+    button { cursor: pointer; }
+    .topbar {
+      height: 76px; display: flex; align-items: center; justify-content: space-between;
+      padding: 0 clamp(18px, 4vw, 56px); background: rgba(255,255,255,.92);
+      border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2;
+      backdrop-filter: blur(14px);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .mark { width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center; background: var(--blue); color: white; }
+    .mark svg { width: 19px; height: 19px; }
+    .brand-name { font-size: 16px; font-weight: 680; letter-spacing: -.025em; }
+    .brand-note { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .top-actions { display: flex; gap: 10px; align-items: center; }
+    .model-wrap { display: flex; align-items: center; gap: 9px; border: 1px solid var(--line); background: var(--white); border-radius: 10px; padding: 0 11px; height: 39px; }
+    .model-wrap svg { color: var(--blue); flex: 0 0 auto; }
+    select { border: 0; outline: 0; background: transparent; color: var(--ink); max-width: min(36vw, 270px); font-size: 13px; font-weight: 600; }
+    .model-wrap:focus-within { border-color: #8bafd2; box-shadow: 0 0 0 3px rgba(21,87,160,.1); }
+    .quiet-button { border: 1px solid var(--line); border-radius: 10px; height: 39px; padding: 0 13px; color: var(--ink); background: var(--white); font-size: 13px; font-weight: 620; }
+    .quiet-button:hover { border-color: #a9b9c7; background: #f8fafb; }
+    main { width: min(100% - 36px, 820px); margin: 0 auto; padding: 36px 0 204px; }
+    .intro { text-align: center; padding: 30px 12px 25px; }
+    h1 { margin: 12px 0 9px; font-size: clamp(27px, 4vw, 36px); font-weight: 660; letter-spacing: -.045em; }
+    .intro p { color: var(--muted); font-size: 14px; margin: 0; line-height: 1.55; }
+    .messages { display: flex; flex-direction: column; gap: 23px; }
+    .message { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 13px; align-items: start; animation: rise .18s ease-out; }
+    @keyframes rise { from { opacity: .4; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+    .avatar { width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; background: #e4eaf0; color: #536679; font-size: 11px; font-weight: 740; }
+    .assistant .avatar { background: var(--blue-pale); color: var(--blue); }
+    .message-content { min-width: 0; padding-top: 1px; }
+    .message-head { display: flex; align-items: baseline; gap: 9px; margin-bottom: 6px; }
+    .message-name { font-size: 12px; font-weight: 700; }
+    .message-time { color: #93a0ac; font-size: 11px; }
+    .message-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.72; font-size: 14px; color: #263441; }
+    .user .message-text { color: #253645; }
+    .pending .message-text::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 5px; vertical-align: middle; border-radius: 50%; background: var(--blue); animation: pulse .8s ease-in-out infinite alternate; }
+    @keyframes pulse { to { opacity: .2; } }
+    .error { margin: 16px 0 0 47px; padding: 11px 13px; border-radius: 9px; color: #873d35; background: #fff0ed; border: 1px solid #f0d1cb; font-size: 12px; line-height: 1.5; }
+    .status-line { min-height: 22px; margin-top: 15px; color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 7px; }
+    .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #68a57e; }
+    .status-line.loading .status-dot { background: #d69b42; animation: pulse .8s infinite alternate; }
+    .composer-dock { position: fixed; z-index: 1; bottom: 0; left: 0; right: 0; padding: 22px 18px 14px; background: linear-gradient(0deg, var(--paper) 76%, rgba(244,246,248,0)); }
+    .composer-area { width: min(100%, 820px); margin: 0 auto; }
+    .composer { border: 1px solid #cfd9e1; background: var(--white); border-radius: 14px; box-shadow: var(--shadow); padding: 12px 13px 10px 16px; transition: border-color .15s, box-shadow .15s; }
+    .composer:focus-within { border-color: #8bafd2; box-shadow: 0 10px 32px rgba(25,47,69,.1), 0 0 0 3px rgba(21,87,160,.08); }
+    textarea { display: block; width: 100%; resize: none; outline: none; border: 0; background: transparent; color: var(--ink); min-height: 27px; max-height: 180px; line-height: 1.55; font-size: 14px; }
+    textarea::placeholder { color: #9aa7b2; }
+    .composer-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 7px; }
+    .hint { color: #96a1ab; font-size: 11px; }
+    .send-button { height: 34px; padding: 0 13px; border: 0; border-radius: 9px; display: inline-flex; align-items: center; gap: 7px; color: white; background: var(--blue); font-size: 12px; font-weight: 680; }
+    .send-button:hover:not(:disabled) { background: var(--blue-dark); }
+    .send-button:disabled { opacity: .45; cursor: default; }
+    .send-button.stop { background: #f2e9e8; color: #873d35; }
+    .send-button.stop:hover { background: #ead8d5; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: .01ms !important; }
+    }
+    @media (max-width: 560px) {
+      .topbar { height: 66px; padding: 0 14px; }
+      .brand-note { display: none; }
+      .brand { gap: 9px; }
+      .top-actions { gap: 7px; }
+      .quiet-button { width: 38px; padding: 0; font-size: 0; }
+      .quiet-button::after { content: "+"; font-size: 20px; font-weight: 400; }
+      .model-wrap { gap: 5px; height: 37px; padding: 0 8px; }
+      select { max-width: 38vw; font-size: 12px; }
+      main { width: min(100% - 28px, 820px); padding-top: 19px; }
+      .intro { padding: 25px 8px 20px; }
+      .message { grid-template-columns: 29px minmax(0, 1fr); gap: 10px; }
+      .avatar { width: 28px; height: 28px; border-radius: 9px; }
+      .error { margin-left: 39px; }
+      .composer-dock { padding: 13px 12px 10px; }
+      .composer { padding-left: 12px; }
+      .hint { font-size: 10px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand" aria-label="MoEShift local chat">
+      <div class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M5 6.5h14M5 12h9M5 17.5h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="17" cy="12" r="2" fill="currentColor"/></svg></div>
+      <div><div class="brand-name">MoEShift</div><div class="brand-note">Private chat on your Mac</div></div>
+    </div>
+    <div class="top-actions">
+      <label class="model-wrap" aria-label="Select local model">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5 14 5v6l-6 3.5L2 11V5l6-3.5Z" stroke="currentColor" stroke-width="1.3"/><path d="m2.5 5.3 5.5 3 5.5-3M8 8.3v5.8" stroke="currentColor" stroke-width="1.3"/></svg>
+        <select id="model-select" aria-label="Model" disabled><option>Loading models…</option></select>
+      </label>
+      <button class="quiet-button" id="new-chat" type="button" aria-label="Start a new chat">New chat</button>
+    </div>
+  </header>
+  <main>
+    <section class="intro" id="intro">
+      <h1>Chat with a local model</h1>
+      <p>Ask a question or work through an idea. Your messages stay on this Mac.</p>
+    </section>
+    <section class="messages" id="messages" aria-live="polite" aria-label="Conversation"></section>
+    <div class="status-line" id="status" role="status"><span class="status-dot"></span><span id="status-text">Connecting to your local model…</span></div>
+    <div id="error" class="error" role="alert" hidden></div>
+  </main>
+  <div class="composer-dock">
+    <div class="composer-area">
+      <form class="composer" id="chat-form">
+        <textarea id="prompt" rows="1" placeholder="Message your local model…" aria-label="Message" disabled></textarea>
+        <div class="composer-foot">
+          <span class="hint">Return to send · Shift + Return for a new line</span>
+          <button class="send-button" id="send" type="submit" disabled><span id="send-label">Send</span><svg id="send-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 8h11M8.5 3.5 13 8l-4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        </div>
+      </form>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const modelSelect = document.querySelector('#model-select');
+      const messagesEl = document.querySelector('#messages');
+      const intro = document.querySelector('#intro');
+      const status = document.querySelector('#status');
+      const statusText = document.querySelector('#status-text');
+      const errorEl = document.querySelector('#error');
+      const form = document.querySelector('#chat-form');
+      const promptEl = document.querySelector('#prompt');
+      const send = document.querySelector('#send');
+      const sendLabel = document.querySelector('#send-label');
+      const sendIcon = document.querySelector('#send-icon');
+      const newChatButton = document.querySelector('#new-chat');
+      let history = [];
+      let controller = null;
+      let assistantText = null;
+      let pending = false;
+
+      function setStatus(message, loading = false) {
+        statusText.textContent = message;
+        status.classList.toggle('loading', loading);
+      }
+      function showError(message) {
+        errorEl.textContent = message;
+        errorEl.hidden = false;
+      }
+      function clearError() { errorEl.hidden = true; errorEl.textContent = ''; }
+      function scrollToBottom(smooth = false) { window.scrollTo({ top: document.documentElement.scrollHeight, behavior: smooth ? 'smooth' : 'auto' }); }
+      function makeMessage(role, text = '') {
+        intro.hidden = true;
+        const article = document.createElement('article');
+        article.className = `message ${role}`;
+        const avatar = document.createElement('div');
+        avatar.className = 'avatar';
+        avatar.setAttribute('aria-hidden', 'true');
+        avatar.textContent = role === 'assistant' ? 'M' : 'YOU';
+        const content = document.createElement('div');
+        content.className = 'message-content';
+        const head = document.createElement('div');
+        head.className = 'message-head';
+        const name = document.createElement('span');
+        name.className = 'message-name';
+        name.textContent = role === 'assistant' ? 'MoEShift' : 'You';
+        const time = document.createElement('span');
+        time.className = 'message-time';
+        time.textContent = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date());
+        const body = document.createElement('div');
+        body.className = 'message-text';
+        body.textContent = text;
+        head.append(name, time);
+        content.append(head, body);
+        article.append(avatar, content);
+        messagesEl.append(article);
+        scrollToBottom(true);
+        return { article, body };
+      }
+      function setPending(isPending) {
+        pending = isPending;
+        newChatButton.disabled = isPending;
+        modelSelect.disabled = isPending || modelSelect.options.length === 0;
+        promptEl.disabled = isPending || modelSelect.options.length === 0;
+        send.disabled = !isPending && (!promptEl.value.trim() || modelSelect.options.length === 0);
+        send.classList.toggle('stop', isPending);
+        sendLabel.textContent = isPending ? 'Stop' : 'Send';
+        sendIcon.hidden = isPending;
+      }
+      function resizePrompt() {
+        promptEl.style.height = 'auto';
+        promptEl.style.height = `${Math.min(promptEl.scrollHeight, 180)}px`;
+      }
+      function handleEvent(payload) {
+        if (payload === '[DONE]') return true;
+        let event;
+        try { event = JSON.parse(payload); }
+        catch { return false; }
+        if (event.error) throw new Error(event.error.message || 'The model returned an error.');
+        const delta = event.choices?.[0]?.delta;
+        if (delta?.reasoning_content && !assistantText) setStatus('Thinking…', true);
+        const content = delta?.content;
+        const text = Array.isArray(content)
+          ? content.map(part => part?.text || '').join('')
+          : content;
+        if (typeof text === 'string' && text) {
+          if (!assistantText) setStatus('Writing reply…', true);
+          assistantText += text;
+          assistantNode.body.textContent = assistantText;
+          scrollToBottom();
+        }
+        return false;
+      }
+      let assistantNode;
+      async function readEvents(response) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let done = false;
+        try {
+          while (!done) {
+            const chunk = await reader.read();
+            done = chunk.done;
+            buffer += decoder.decode(chunk.value || new Uint8Array(), { stream: !done });
+            const events = buffer.split(/\r?\n\r?\n/);
+            buffer = events.pop() || '';
+            for (const event of events) {
+              const payload = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+              if (payload && handleEvent(payload)) return;
+            }
+          }
+          if (buffer.trim()) {
+            const payload = buffer.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+            if (payload) handleEvent(payload);
+          }
+        } finally {
+          try { await reader.cancel(); } catch {}
+        }
+      }
+      async function loadModels() {
+        try {
+          const response = await fetch('/v1/models');
+          if (!response.ok) throw new Error(`Could not load local models (HTTP ${response.status}).`);
+          const data = await response.json();
+          const models = Array.isArray(data.data) ? data.data : [];
+          modelSelect.replaceChildren();
+          for (const model of models) {
+            const option = document.createElement('option');
+            option.value = model.id;
+            option.textContent = model.id;
+            modelSelect.append(option);
+          }
+          if (!models.length) throw new Error('No local models are configured.');
+          modelSelect.disabled = false;
+          promptEl.disabled = false;
+          send.disabled = true;
+          setStatus(`${models.length} local model${models.length === 1 ? '' : 's'} ready`);
+          promptEl.focus();
+        } catch (error) {
+          setStatus('Local server unavailable');
+          showError(`${error.message} Check that MoEShift is running, then reload this page.`);
+        }
+      }
+      async function sendMessage(text) {
+        const user = { role: 'user', content: text };
+        history.push(user);
+        makeMessage('user', text);
+        assistantNode = makeMessage('assistant');
+        assistantNode.article.classList.add('pending');
+        assistantText = '';
+        clearError();
+        setStatus(`Waiting for ${modelSelect.value}…`, true);
+        controller = new AbortController();
+        setPending(true);
+        try {
+          const response = await fetch('/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+            body: JSON.stringify({ model: modelSelect.value, messages: history, stream: true }),
+            signal: controller.signal
+          });
+          if (!response.ok) {
+            const body = await response.text();
+            let message = body;
+            try { message = JSON.parse(body).error?.message || body; } catch {}
+            throw new Error(message || `Request failed (HTTP ${response.status}).`);
+          }
+          if (!response.body) throw new Error('This browser cannot read the streamed response.');
+          await readEvents(response);
+          if (assistantText) history.push({ role: 'assistant', content: assistantText });
+          if (!assistantText) assistantNode.body.textContent = 'The model ended without a text response.';
+          setStatus('Response complete');
+        } catch (error) {
+          if (error.name === 'AbortError') {
+            assistantNode.article.classList.remove('pending');
+            if (!assistantText) assistantNode.body.textContent = 'Generation stopped.';
+            else history.push({ role: 'assistant', content: assistantText });
+            setStatus('Generation stopped');
+          } else {
+            assistantNode.article.classList.remove('pending');
+            assistantNode.body.textContent = assistantText;
+            if (assistantText) history.push({ role: 'assistant', content: assistantText });
+            showError(error.message || 'The request could not be completed.');
+            setStatus('Something went wrong');
+          }
+        } finally {
+          assistantNode.article.classList.remove('pending');
+          controller = null;
+          setPending(false);
+          promptEl.focus();
+          scrollToBottom();
+        }
+      }
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (pending) { controller?.abort(); return; }
+        const text = promptEl.value.trim();
+        if (!text || !modelSelect.value) return;
+        promptEl.value = '';
+        resizePrompt();
+        void sendMessage(text);
+      });
+      promptEl.addEventListener('input', () => { resizePrompt(); if (!pending) send.disabled = !promptEl.value.trim(); });
+      promptEl.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+          event.preventDefault();
+          form.requestSubmit();
+        }
+      });
+      document.querySelector('#new-chat').addEventListener('click', () => {
+        if (pending) { controller?.abort(); }
+        history = [];
+        messagesEl.replaceChildren();
+        intro.hidden = false;
+        clearError();
+        promptEl.value = '';
+        resizePrompt();
+        setStatus('New conversation');
+        promptEl.focus();
+      });
+      modelSelect.addEventListener('change', () => setStatus(`Using ${modelSelect.value}`));
+      void loadModels();
+    })();
+  </script>
+</body>
+</html>

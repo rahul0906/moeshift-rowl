@@ -52,6 +52,11 @@ target_include_directories(${TARGET_VOXCPM2} PRIVATE ${CMAKE_SOURCE_DIR}/vendor)
 
 # Minimal OpenAI-compatible server using the current server runtime
 
+set(MOESHIFT_CHAT_HTML "${CMAKE_CURRENT_SOURCE_DIR}/public-moeshift/index.html")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MOESHIFT_CHAT_HTML}")
+file(READ "${MOESHIFT_CHAT_HTML}" MOESHIFT_CHAT_HTML_CONTENT)
+configure_file(moeshift-chat-page.h.in moeshift-chat-page.h @ONLY)
+
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ui.h"
     "#pragma once\n"
 )

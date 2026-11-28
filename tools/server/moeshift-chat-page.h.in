@@ -1,0 +1,5 @@
+#pragma once
+
+#include <string_view>
+
+inline constexpr std::string_view moeshift_chat_page = R"MOESHIFT_HTML(@MOESHIFT_CHAT_HTML_CONTENT@)MOESHIFT_HTML";

@@ -47,6 +47,35 @@ Configure your coding agent or API client with the OpenAI-compatible base URL
 | Inkling 2 Mini (26B) | `inkling-2-mini` |
 | Qwen3.6 (35B) | `qwen-3.6-35b-a3b-q6-xl` |
 
+## Browser chat with local models
+
+From a source checkout with MoEShift built, run the launcher and open the
+printed **Local chat** URL (normally `http://127.0.0.1:8080/`). Choose a model
+from the chat's model menu. The server loads the selected model on the first
+message, streams the reply and keeps one model worker active at a time.
+
+```sh
+./scripts/start_moeshift.sh --list-models
+./scripts/start_moeshift.sh --ctx-size 30000 --port 8081
+```
+
+With no model paths specified, the launcher uses your configured models and
+looks for existing GGUFs in `~/.moeshift/models`, the checkout's `models/`
+directory and the local Hugging Face cache. To add GGUFs from elsewhere, use
+`--models-dir DIR` or pass `--model FILE` once for each file. For a split GGUF,
+pass the first shard. Add `--config FILE` to use a specific configuration.
+
+```sh
+./scripts/start_moeshift.sh --models-dir "$HOME/Downloads/models" --ctx-size 4096
+./scripts/start_moeshift.sh --config "$HOME/my-moeshift.json"
+```
+
+The launcher uses Python 3 and writes a temporary JSON configuration for each
+run. Existing SSD streaming profiles retain their expert packs. Newly discovered
+models load directly from GGUF and may need more memory. To enable SSD streaming
+for a supported variant, configure its matching expert pack using the
+[configuration guide](configs/README.md). Press Ctrl-C to stop the server.
+
 ## Tested models and benchmarks
 
 ### Qwen 3.8 Flash Next on M5 Pro
