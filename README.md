@@ -53,6 +53,12 @@ From a source checkout with MoEShift built, run the launcher and open the
 printed **Local chat** URL (normally `http://127.0.0.1:8080/`). Choose a model
 from the chat's model menu. The server loads the selected model on the first
 message, streams the reply and keeps one model worker active at a time.
+The chat shows generated tokens and generation speed as the reply streams.
+Hover over, focus, or tap the context ring beside **Send** to see how much of the
+active model's context is occupied and review token usage. Scroll up during a
+reply to pause auto-scroll, or return to the bottom to follow the live reply.
+Open **Reasoning** on a reply to read reasoning text when the model emits it.
+Use the appearance menu to choose System, Light or Dark.
 
 ```sh
 ./scripts/start_moeshift.sh --list-models

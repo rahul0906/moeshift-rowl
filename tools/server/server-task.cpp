@@ -639,6 +639,13 @@ json result_timings::to_json() const {
         {"predicted_per_second",   predicted_per_second},
     };
 
+    if (context_tokens >= 0) {
+        base["context_tokens"] = context_tokens;
+    }
+    if (context_size >= 0) {
+        base["context_size"] = context_size;
+    }
+
     if (draft_n > 0) {
         base["draft_n"] = draft_n;
         base["draft_n_accepted"] = draft_n_accepted;

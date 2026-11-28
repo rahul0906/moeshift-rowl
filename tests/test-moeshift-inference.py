@@ -87,14 +87,36 @@ def model(path, arch):
     writer.close()
 
 
-def request(port, method, path, body=None):
+def request(port, method, path, body=None, *, allowed_statuses=(200,)):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
         conn.request(method, path, None if body is None else json.dumps(body), {"Content-Type": "application/json"})
         response = conn.getresponse()
         data = response.read()
-        assert response.status == 200, data
+        assert response.status in allowed_statuses, data
         return json.loads(data)
+    finally:
+        conn.close()
+
+
+def stream_request(port, path, body):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        data = response.read()
+        assert response.status == 200, data
+        events = []
+        done = False
+        for line in data.decode().splitlines():
+            if not line.startswith("data:"):
+                continue
+            payload = line[len("data:"):].strip()
+            if payload == "[DONE]":
+                done = True
+            elif payload:
+                events.append(json.loads(payload))
+        return events, done
     finally:
         conn.close()
 
@@ -123,11 +145,13 @@ if __name__ == "__main__":
                 deadline = time.monotonic() + 20
                 while True:
                     try:
-                        request(port, "GET", "/health")
-                        break
+                        health = request(port, "GET", "/health", allowed_statuses=(200, 503))
+                        if health.get("status") == "ok":
+                            break
                     except OSError:
-                        assert proc.poll() is None and time.monotonic() < deadline, "Server did not start"
-                        time.sleep(.05)
+                        pass
+                    assert proc.poll() is None and time.monotonic() < deadline, "Server did not start"
+                    time.sleep(.05)
                 for arch in profiles:
                     body = {"model": arch, "prompt": "abc", "max_tokens": 8, "temperature": 0, "seed": 1}
                     result = request(port, "POST", "/v1/completions", body)
@@ -141,6 +165,27 @@ if __name__ == "__main__":
                     chat = request(port, "POST", "/v1/chat/completions", {
                         "model": arch, "messages": [{"role": "user", "content": "abc"}], "max_tokens": 4, "temperature": 0})
                     assert chat["usage"]["completion_tokens"] > 0
+                    if arch in ("llama", "qwen3moe", "mamba"):
+                        events, done = stream_request(port, "/v1/chat/completions", {
+                            "model": arch,
+                            "messages": [{"role": "user", "content": "abc"}],
+                            "max_tokens": 4,
+                            "temperature": 0,
+                            "stream": True,
+                            "stream_options": {"include_usage": True},
+                            "timings_per_token": True,
+                        })
+                        assert done, (arch, events)
+                        assert events, arch
+                        usage_events = [event for event in events if "usage" in event]
+                        assert len(usage_events) == 1, (arch, events)
+                        final = usage_events[0]
+                        assert events[-1] is final, (arch, events)
+                        usage = final["usage"]
+                        timings = final["timings"]
+                        assert 0 < usage["completion_tokens"] <= 4, (arch, usage)
+                        assert 0 < timings["context_tokens"] <= timings["context_size"] == 256, (arch, timings)
+                        assert timings["predicted_n"] == usage["completion_tokens"], (arch, timings, usage)
                     print("PASS synthetic prefill/decode, chat and completions:", arch)
             except BaseException:
                 log.seek(0)

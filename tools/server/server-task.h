@@ -261,6 +261,10 @@ struct server_task {
 struct result_timings {
     int32_t cache_n = -1;
 
+    // Optional context occupancy metadata for the slot that handled this request.
+    int32_t context_tokens = -1;
+    int32_t context_size = -1;
+
     int32_t prompt_n = -1;
     double prompt_ms = 0.0;
     double prompt_per_token_ms = 0.0;

@@ -398,6 +398,10 @@ struct server_slot {
         result_timings timings;
         timings.cache_n = n_prompt_tokens_cache;
 
+        // A freshly sampled token occupies context after the next decode step.
+        timings.context_tokens = prompt.n_tokens();
+        timings.context_size   = n_ctx;
+
         timings.prompt_n            = n_prompt_tokens_processed;
         timings.prompt_ms           = t_prompt_processing;
         timings.prompt_per_token_ms = t_prompt_processing / n_prompt_tokens_processed;

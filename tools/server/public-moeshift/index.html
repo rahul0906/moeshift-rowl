@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>MoEShift</title>
   <style>
     :root {
@@ -16,21 +16,46 @@
       --blue: #1557a0;
       --blue-dark: #10477f;
       --blue-pale: #e8f1fa;
+      --on-blue: #fff;
+      --hover: #f8fafb;
+      --hover-line: #a9b9c7;
+      --error-ink: #873d35;
+      --error-paper: #fff0ed;
+      --error-line: #f0d1cb;
       --shadow: 0 10px 32px rgba(25, 47, 69, .08);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --paper: #101820;
+      --white: #17232e;
+      --ink: #e2eaf1;
+      --muted: #a0b0bf;
+      --line: #2a3947;
+      --blue: #76afe8;
+      --blue-dark: #9ac8f4;
+      --blue-pale: #1e3449;
+      --on-blue: #10202f;
+      --hover: #202f3c;
+      --hover-line: #526477;
+      --error-ink: #f1b5a9;
+      --error-paper: #382321;
+      --error-line: #63413c;
+      --shadow: 0 10px 32px rgba(0, 0, 0, .28);
     }
     * { box-sizing: border-box; }
     body { margin: 0; min-width: 320px; background: var(--paper); color: var(--ink); }
     button, textarea, select { font: inherit; }
     button { cursor: pointer; }
+    button:focus-visible, select:focus-visible, summary:focus-visible, textarea:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
     .topbar {
       height: 76px; display: flex; align-items: center; justify-content: space-between;
-      padding: 0 clamp(18px, 4vw, 56px); background: rgba(255,255,255,.92);
+      padding: 0 clamp(18px, 4vw, 56px); background: color-mix(in srgb, var(--white) 92%, transparent);
       border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2;
       backdrop-filter: blur(14px);
     }
     .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
-    .mark { width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center; background: var(--blue); color: white; }
+    .mark { width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center; background: var(--blue); color: var(--on-blue); }
     .mark svg { width: 19px; height: 19px; }
     .brand-name { font-size: 16px; font-weight: 680; letter-spacing: -.025em; }
     .brand-note { color: var(--muted); font-size: 12px; margin-top: 2px; }
@@ -40,7 +65,9 @@
     select { border: 0; outline: 0; background: transparent; color: var(--ink); max-width: min(36vw, 270px); font-size: 13px; font-weight: 600; }
     .model-wrap:focus-within { border-color: #8bafd2; box-shadow: 0 0 0 3px rgba(21,87,160,.1); }
     .quiet-button { border: 1px solid var(--line); border-radius: 10px; height: 39px; padding: 0 13px; color: var(--ink); background: var(--white); font-size: 13px; font-weight: 620; }
-    .quiet-button:hover { border-color: #a9b9c7; background: #f8fafb; }
+    .quiet-button:hover:not(:disabled) { border-color: var(--hover-line); background: var(--hover); }
+    .appearance-wrap { display: flex; align-items: center; gap: 7px; border: 1px solid var(--line); background: var(--white); border-radius: 10px; padding: 0 10px; height: 39px; color: var(--muted); }
+    .appearance-wrap select { max-width: 86px; font-size: 12px; font-weight: 600; }
     main { width: min(100% - 36px, 820px); margin: 0 auto; padding: 36px 0 204px; }
     .intro { text-align: center; padding: 30px 12px 25px; }
     h1 { margin: 12px 0 9px; font-size: clamp(27px, 4vw, 36px); font-weight: 660; letter-spacing: -.045em; }
@@ -53,40 +80,65 @@
     .message-content { min-width: 0; padding-top: 1px; }
     .message-head { display: flex; align-items: baseline; gap: 9px; margin-bottom: 6px; }
     .message-name { font-size: 12px; font-weight: 700; }
-    .message-time { color: #93a0ac; font-size: 11px; }
-    .message-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.72; font-size: 14px; color: #263441; }
-    .user .message-text { color: #253645; }
+    .message-time { color: var(--muted); font-size: 11px; }
+    .message-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.72; font-size: 14px; color: var(--ink); }
+    .reasoning { margin: 0 0 11px; border-left: 2px solid #a6bbd0; padding-left: 11px; color: var(--muted); }
+    .reasoning summary { cursor: pointer; font-size: 12px; font-weight: 620; color: var(--muted); }
+    .reasoning-text { margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
+    .reply-meta { display: flex; flex-wrap: wrap; gap: 7px 13px; margin-top: 10px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+    .reply-meta:empty { display: none; }
     .pending .message-text::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 5px; vertical-align: middle; border-radius: 50%; background: var(--blue); animation: pulse .8s ease-in-out infinite alternate; }
     @keyframes pulse { to { opacity: .2; } }
-    .error { margin: 16px 0 0 47px; padding: 11px 13px; border-radius: 9px; color: #873d35; background: #fff0ed; border: 1px solid #f0d1cb; font-size: 12px; line-height: 1.5; }
+    .error { margin: 16px 0 0 47px; padding: 11px 13px; border-radius: 9px; color: var(--error-ink); background: var(--error-paper); border: 1px solid var(--error-line); font-size: 12px; line-height: 1.5; }
     .status-line { min-height: 22px; margin-top: 15px; color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 7px; }
     .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #68a57e; }
     .status-line.loading .status-dot { background: #d69b42; animation: pulse .8s infinite alternate; }
-    .composer-dock { position: fixed; z-index: 1; bottom: 0; left: 0; right: 0; padding: 22px 18px 14px; background: linear-gradient(0deg, var(--paper) 76%, rgba(244,246,248,0)); }
+    .composer-dock { position: fixed; z-index: 1; bottom: 0; left: 0; right: 0; padding: 22px 18px 14px; background: linear-gradient(0deg, var(--paper) 76%, transparent); }
     .composer-area { width: min(100%, 820px); margin: 0 auto; }
-    .composer { border: 1px solid #cfd9e1; background: var(--white); border-radius: 14px; box-shadow: var(--shadow); padding: 12px 13px 10px 16px; transition: border-color .15s, box-shadow .15s; }
+    .composer-actions { position: relative; display: flex; align-items: center; gap: 9px; }
+    .context-wrap { position: static; display: inline-flex; align-items: center; }
+    .context-trigger { width: 34px; height: 34px; padding: 3px; display: grid; place-items: center; border: 0; border-radius: 50%; background: transparent; color: var(--ink); }
+    .context-trigger:hover { background: var(--hover); }
+    .context-ring { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 50%; background: conic-gradient(var(--blue) var(--context-progress, 0%), var(--line) 0); }
+    .context-ring::after { content: ""; width: 19px; height: 19px; border-radius: 50%; background: var(--white); }
+    .context-popover { position: absolute; z-index: 5; right: 0; bottom: calc(100% + 9px); width: min(292px, calc(100vw - 36px)); padding: 13px 14px 12px; border: 1px solid var(--line); border-radius: 12px; color: var(--ink); background: var(--white); box-shadow: 0 12px 34px rgba(16, 35, 52, .2); opacity: 0; visibility: hidden; transform: translateY(4px); pointer-events: none; transition: opacity .12s ease, transform .12s ease, visibility .12s; }
+    .context-wrap.is-open .context-popover { opacity: 1; visibility: visible; transform: translateY(0); pointer-events: auto; }
+    .context-popover[hidden] { display: none; }
+    .context-popover-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 10px; }
+    .context-popover-title { font-size: 12px; font-weight: 700; }
+    .context-percent { font-size: 12px; font-weight: 680; font-variant-numeric: tabular-nums; }
+    .context-bar { height: 4px; overflow: hidden; border-radius: 99px; background: var(--line); }
+    .context-bar-fill { display: block; width: 0; height: 100%; border-radius: inherit; background: var(--blue); transition: width .18s ease; }
+    .context-summary { display: flex; justify-content: space-between; gap: 10px; margin: 6px 0 11px; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+    .context-details { display: grid; grid-template-columns: 1fr auto; gap: 7px 14px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 11px; }
+    .context-details dt { color: var(--muted); }
+    .context-details dt.context-group { color: var(--ink); font-weight: 680; padding-top: 5px; }
+    .context-details dd.context-group { padding-top: 5px; }
+    .context-details dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+    .context-empty { margin: 10px 0 0; color: var(--muted); font-size: 10px; line-height: 1.4; }
+    .composer { border: 1px solid var(--line); background: var(--white); border-radius: 14px; box-shadow: var(--shadow); padding: 12px 13px 10px 16px; transition: border-color .15s, box-shadow .15s; }
     .composer:focus-within { border-color: #8bafd2; box-shadow: 0 10px 32px rgba(25,47,69,.1), 0 0 0 3px rgba(21,87,160,.08); }
     textarea { display: block; width: 100%; resize: none; outline: none; border: 0; background: transparent; color: var(--ink); min-height: 27px; max-height: 180px; line-height: 1.55; font-size: 14px; }
     textarea::placeholder { color: #9aa7b2; }
     .composer-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 7px; }
-    .hint { color: #96a1ab; font-size: 11px; }
-    .send-button { height: 34px; padding: 0 13px; border: 0; border-radius: 9px; display: inline-flex; align-items: center; gap: 7px; color: white; background: var(--blue); font-size: 12px; font-weight: 680; }
+    .hint { color: var(--muted); font-size: 11px; }
+    .send-button { height: 34px; padding: 0 13px; border: 0; border-radius: 9px; display: inline-flex; align-items: center; gap: 7px; color: var(--on-blue); background: var(--blue); font-size: 12px; font-weight: 680; }
     .send-button:hover:not(:disabled) { background: var(--blue-dark); }
     .send-button:disabled { opacity: .45; cursor: default; }
-    .send-button.stop { background: #f2e9e8; color: #873d35; }
-    .send-button.stop:hover { background: #ead8d5; }
+    .send-button.stop { background: var(--error-paper); color: var(--error-ink); }
+    .send-button.stop:hover { background: var(--error-line); }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: .01ms !important; }
     }
     @media (max-width: 560px) {
-      .topbar { height: 66px; padding: 0 14px; }
+      .topbar { height: auto; flex-wrap: wrap; gap: 9px; padding: 10px 14px; }
       .brand-note { display: none; }
       .brand { gap: 9px; }
-      .top-actions { gap: 7px; }
+      .top-actions { width: 100%; gap: 7px; }
       .quiet-button { width: 38px; padding: 0; font-size: 0; }
       .quiet-button::after { content: "+"; font-size: 20px; font-weight: 400; }
-      .model-wrap { gap: 5px; height: 37px; padding: 0 8px; }
-      select { max-width: 38vw; font-size: 12px; }
+      .model-wrap { flex: 1; min-width: 0; gap: 5px; height: 37px; padding: 0 8px; }
+      .model-wrap select { width: 100%; max-width: none; min-width: 0; font-size: 12px; }
       main { width: min(100% - 28px, 820px); padding-top: 19px; }
       .intro { padding: 25px 8px 20px; }
       .message { grid-template-columns: 29px minmax(0, 1fr); gap: 10px; }
@@ -95,6 +147,7 @@
       .composer-dock { padding: 13px 12px 10px; }
       .composer { padding-left: 12px; }
       .hint { font-size: 10px; }
+      .context-popover { width: min(292px, calc(100vw - 28px)); }
     }
   </style>
 </head>
@@ -108,6 +161,14 @@
       <label class="model-wrap" aria-label="Select local model">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5 14 5v6l-6 3.5L2 11V5l6-3.5Z" stroke="currentColor" stroke-width="1.3"/><path d="m2.5 5.3 5.5 3 5.5-3M8 8.3v5.8" stroke="currentColor" stroke-width="1.3"/></svg>
         <select id="model-select" aria-label="Model" disabled><option>Loading models…</option></select>
+      </label>
+      <label class="appearance-wrap">
+        <span aria-hidden="true">◐</span>
+        <select id="theme-select" aria-label="Appearance">
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
       </label>
       <button class="quiet-button" id="new-chat" type="button" aria-label="Start a new chat">New chat</button>
     </div>
@@ -127,7 +188,30 @@
         <textarea id="prompt" rows="1" placeholder="Message your local model…" aria-label="Message" disabled></textarea>
         <div class="composer-foot">
           <span class="hint">Return to send · Shift + Return for a new line</span>
-          <button class="send-button" id="send" type="submit" disabled><span id="send-label">Send</span><svg id="send-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 8h11M8.5 3.5 13 8l-4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          <div class="composer-actions">
+            <div class="context-wrap" id="context-wrap">
+              <button class="context-trigger" id="context-trigger" type="button" aria-label="Context details" aria-expanded="false" aria-controls="context-popover">
+                <span class="context-ring" aria-hidden="true"></span>
+              </button>
+              <section class="context-popover" id="context-popover" aria-label="Context details">
+                <div class="context-popover-head"><span class="context-popover-title">Context</span><span class="context-percent" id="context-percent">—</span></div>
+                <div class="context-bar" aria-hidden="true"><span class="context-bar-fill" id="context-bar-fill"></span></div>
+                <div class="context-summary"><span id="context-used">Used —</span><span id="context-remaining">— remaining</span></div>
+                <dl class="context-details">
+                  <dt class="context-group">Across all turns</dt><dd class="context-group"></dd>
+                  <dt>Evaluated prompt tokens</dt><dd id="context-prompts-total">—</dd>
+                  <dt>Generated tokens</dt><dd id="context-generated-total">—</dd>
+                  <dt class="context-group">This turn</dt><dd class="context-group"></dd>
+                  <dt>Prompt in cache</dt><dd id="context-prompt-kv">—</dd>
+                  <dt>Generated in cache</dt><dd id="context-generated-kv">—</dd>
+                  <dt>Cache total</dt><dd id="context-cache-total">—</dd>
+                  <dt>Average generation speed</dt><dd id="context-speed">—</dd>
+                </dl>
+                <p class="context-empty" id="context-empty">Usage appears after the model starts responding.</p>
+              </section>
+            </div>
+            <button class="send-button" id="send" type="submit" disabled><span id="send-label">Send</span><svg id="send-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 8h11M8.5 3.5 13 8l-4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          </div>
         </div>
       </form>
     </div>
@@ -146,10 +230,168 @@
       const sendLabel = document.querySelector('#send-label');
       const sendIcon = document.querySelector('#send-icon');
       const newChatButton = document.querySelector('#new-chat');
+      const themeSelect = document.querySelector('#theme-select');
+      const contextWrap = document.querySelector('#context-wrap');
+      const contextTrigger = document.querySelector('#context-trigger');
+      const contextPopover = document.querySelector('#context-popover');
+      const contextBarFill = document.querySelector('#context-bar-fill');
+      const contextPercent = document.querySelector('#context-percent');
+      const contextUsed = document.querySelector('#context-used');
+      const contextRemaining = document.querySelector('#context-remaining');
+      const contextPromptKV = document.querySelector('#context-prompt-kv');
+      const contextGeneratedKV = document.querySelector('#context-generated-kv');
+      const contextCacheTotal = document.querySelector('#context-cache-total');
+      const contextPromptTotal = document.querySelector('#context-prompts-total');
+      const contextGeneratedTotal = document.querySelector('#context-generated-total');
+      const contextSpeed = document.querySelector('#context-speed');
+      const contextEmpty = document.querySelector('#context-empty');
+      const systemTheme = matchMedia('(prefers-color-scheme: dark)');
       let history = [];
       let controller = null;
       let assistantText = null;
+      let reasoningText = '';
+      let replyStats = null;
       let pending = false;
+      let currentContext = null;
+      let totals = { promptTokens: 0, completionTokens: 0 };
+      let currentTurnCommitted = false;
+      let contextPinnedOpen = false;
+      let contextCloseTimer = null;
+
+      function setContextOpen(open) {
+        contextWrap.classList.toggle('is-open', open);
+        contextTrigger.setAttribute('aria-expanded', String(open));
+      }
+      contextTrigger.addEventListener('click', () => {
+        contextPinnedOpen = !contextPinnedOpen;
+        setContextOpen(contextPinnedOpen);
+      });
+      function scheduleContextClose() {
+        clearTimeout(contextCloseTimer);
+        contextCloseTimer = setTimeout(() => {
+          if (!contextPinnedOpen && !contextWrap.matches(':hover') && !contextWrap.contains(document.activeElement)) setContextOpen(false);
+        }, 220);
+      }
+      contextWrap.addEventListener('pointerenter', () => {
+        clearTimeout(contextCloseTimer);
+        setContextOpen(true);
+      });
+      contextWrap.addEventListener('pointerleave', () => {
+        if (!contextPinnedOpen && !contextWrap.contains(document.activeElement)) scheduleContextClose();
+      });
+      contextPopover.addEventListener('pointerenter', () => {
+        clearTimeout(contextCloseTimer);
+        setContextOpen(true);
+      });
+      contextPopover.addEventListener('pointerleave', scheduleContextClose);
+      contextWrap.addEventListener('focusin', () => setContextOpen(true));
+      contextWrap.addEventListener('focusout', () => queueMicrotask(() => {
+        if (!contextPinnedOpen && !contextWrap.contains(document.activeElement)) scheduleContextClose();
+      }));
+      document.addEventListener('pointerdown', event => {
+        if (!contextWrap.contains(event.target)) {
+          contextPinnedOpen = false;
+          setContextOpen(false);
+        }
+      });
+      document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && contextWrap.classList.contains('is-open')) {
+          contextPinnedOpen = false;
+          setContextOpen(false);
+        }
+      });
+
+      function setTheme(theme, persist = false) {
+        const allowed = ['system', 'light', 'dark'];
+        const selected = allowed.includes(theme) ? theme : 'system';
+        document.documentElement.dataset.theme = selected === 'system'
+          ? (systemTheme.matches ? 'dark' : 'light')
+          : selected;
+        themeSelect.value = selected;
+        if (persist) {
+          try { localStorage.setItem('moeshift-theme', selected); } catch {}
+        }
+      }
+      let savedTheme = 'system';
+      try { savedTheme = localStorage.getItem('moeshift-theme') || 'system'; } catch {}
+      setTheme(savedTheme);
+      themeSelect.addEventListener('change', () => setTheme(themeSelect.value, true));
+      systemTheme.addEventListener('change', () => setTheme(themeSelect.value));
+
+      function formatCount(value) {
+        return value.toLocaleString();
+      }
+      function formatOptionalCount(value) {
+        return Number.isFinite(value) && value >= 0 ? formatCount(value) : '—';
+      }
+      function renderContext() {
+        const { used, size, promptInCache, generatedInCache } = currentContext || {};
+        const available = Number.isFinite(used) && Number.isFinite(size) && used >= 0 && size > 0;
+        contextEmpty.hidden = available;
+        contextUsed.textContent = available ? `${formatCount(used)} / ${formatCount(size)} used` : 'Used —';
+        const percent = available ? Math.min(100, Math.max(0, used / size * 100)) : 0;
+        const remaining = available ? Math.max(0, size - used) : null;
+        contextPercent.textContent = available ? `${percent.toFixed(1)}%` : '—';
+        contextRemaining.textContent = available ? `${formatCount(remaining)} remaining` : '— remaining';
+        contextBarFill.style.width = `${percent}%`;
+        contextWrap.style.setProperty('--context-progress', `${percent}%`);
+        contextTrigger.setAttribute('aria-label', available ? `Context ${percent.toFixed(1)} percent used. Show details` : 'Context details');
+        contextPopover.setAttribute('aria-label', available ? `Context: ${formatCount(used)} of ${formatCount(size)} tokens used` : 'Context details');
+        contextPromptKV.textContent = formatOptionalCount(promptInCache);
+        contextGeneratedKV.textContent = formatOptionalCount(generatedInCache);
+        contextCacheTotal.textContent = available ? `${formatCount(used)} / ${formatCount(size)}` : '—';
+        const live = currentTurnCommitted ? null : replyStats;
+        contextPromptTotal.textContent = formatCount(totals.promptTokens + (live?.evaluatedPromptTokens ?? 0));
+        contextGeneratedTotal.textContent = formatCount(totals.completionTokens + (live?.completionTokens ?? 0));
+        contextSpeed.textContent = Number.isFinite(replyStats?.speed) && replyStats.speed >= 0 ? `${replyStats.speed.toFixed(1)} tokens/s` : '—';
+      }
+      function updateContext(timings) {
+        const used = timings.context_tokens;
+        const size = timings.context_size;
+        const prompt = timings.prompt_n;
+        const cachedPrompt = timings.cache_n;
+        const generated = timings.predicted_n;
+        const totalPrompt = Number.isFinite(prompt) && prompt >= 0 && Number.isFinite(cachedPrompt) && cachedPrompt >= 0
+          ? prompt + cachedPrompt
+          : null;
+        let promptInCache = null;
+        let generatedInCache = null;
+        if (Number.isFinite(used) && used >= 0 && Number.isFinite(generated) && generated >= 0
+          && Number.isFinite(totalPrompt) && Math.abs(used - totalPrompt - generated) <= 1
+          && used >= totalPrompt) {
+          promptInCache = totalPrompt;
+          generatedInCache = used - totalPrompt;
+        }
+        if (Number.isFinite(prompt) && prompt >= 0) replyStats.evaluatedPromptTokens = prompt;
+        if (Number.isFinite(totalPrompt) && !Number.isFinite(replyStats.promptTokens)) replyStats.promptTokens = totalPrompt;
+        if (Number.isFinite(used) && Number.isFinite(size) && used >= 0 && size > 0) {
+          currentContext = { used, size, promptInCache, generatedInCache };
+        }
+      }
+      function clearCurrentContext() {
+        currentContext = null;
+        renderContext();
+      }
+      function commitTurnTotals() {
+        if (currentTurnCommitted || !replyStats) return;
+        totals.promptTokens += replyStats.evaluatedPromptTokens ?? 0;
+        totals.completionTokens += replyStats.completionTokens ?? 0;
+        currentTurnCommitted = true;
+        renderContext();
+      }
+      function renderReplyStats() {
+        const values = [];
+        if (Number.isFinite(replyStats.completionTokens)) values.push(`Generated ${formatCount(replyStats.completionTokens)} tokens`);
+        if (Number.isFinite(replyStats.speed) && replyStats.speed >= 0) values.push(`${replyStats.speed.toFixed(1)} tokens/s`);
+        if (Number.isFinite(replyStats.promptTokens)) values.push(`Prompt ${formatCount(replyStats.promptTokens)} tokens`);
+        if (Number.isFinite(replyStats.totalTokens)) values.push(`${formatCount(replyStats.totalTokens)} total`);
+        assistantNode.meta.replaceChildren();
+        for (const value of values) {
+          const item = document.createElement('span');
+          item.textContent = value;
+          assistantNode.meta.append(item);
+        }
+      }
 
       function setStatus(message, loading = false) {
         statusText.textContent = message;
@@ -160,8 +402,10 @@
         errorEl.hidden = false;
       }
       function clearError() { errorEl.hidden = true; errorEl.textContent = ''; }
+      function isNearBottom() { return window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 32; }
       function scrollToBottom(smooth = false) { window.scrollTo({ top: document.documentElement.scrollHeight, behavior: smooth ? 'smooth' : 'auto' }); }
       function makeMessage(role, text = '') {
+        const follow = isNearBottom();
         intro.hidden = true;
         const article = document.createElement('article');
         article.className = `message ${role}`;
@@ -183,11 +427,32 @@
         body.className = 'message-text';
         body.textContent = text;
         head.append(name, time);
-        content.append(head, body);
+        content.append(head);
+        let reasoning = null;
+        let reasoningBody = null;
+        let meta = null;
+        if (role === 'assistant') {
+          reasoning = document.createElement('details');
+          reasoning.className = 'reasoning';
+          reasoning.hidden = true;
+          const summary = document.createElement('summary');
+          summary.textContent = 'Reasoning';
+          reasoningBody = document.createElement('div');
+          reasoningBody.className = 'reasoning-text';
+          reasoning.append(summary, reasoningBody);
+          content.append(reasoning);
+        }
+        content.append(body);
+        if (role === 'assistant') {
+          meta = document.createElement('div');
+          meta.className = 'reply-meta';
+          meta.setAttribute('aria-label', 'Reply statistics');
+          content.append(meta);
+        }
         article.append(avatar, content);
         messagesEl.append(article);
-        scrollToBottom(true);
-        return { article, body };
+        if (follow) scrollToBottom(true);
+        return { article, body, reasoning, reasoningBody, meta };
       }
       function setPending(isPending) {
         pending = isPending;
@@ -209,8 +474,31 @@
         try { event = JSON.parse(payload); }
         catch { return false; }
         if (event.error) throw new Error(event.error.message || 'The model returned an error.');
+        const follow = isNearBottom();
+        if (event.timings) {
+          const timings = event.timings;
+          updateContext(timings);
+          const count = timings.predicted_n;
+          const speed = timings.predicted_per_second;
+          if (Number.isFinite(count) && count >= 0) replyStats.completionTokens = count;
+          if (Number.isFinite(speed) && speed >= 0) replyStats.speed = speed;
+        }
+        if (event.usage && typeof event.usage === 'object') {
+          const usage = event.usage;
+          const completion = usage.completion_tokens;
+          const prompt = usage.prompt_tokens;
+          const total = usage.total_tokens;
+          if (Number.isFinite(completion) && completion >= 0) replyStats.completionTokens = completion;
+          if (Number.isFinite(prompt) && prompt >= 0) replyStats.promptTokens = prompt;
+          if (Number.isFinite(total) && total >= 0) replyStats.totalTokens = total;
+        }
         const delta = event.choices?.[0]?.delta;
-        if (delta?.reasoning_content && !assistantText) setStatus('Thinking…', true);
+        if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content) {
+          reasoningText += delta.reasoning_content;
+          assistantNode.reasoningBody.textContent = reasoningText;
+          assistantNode.reasoning.hidden = false;
+          if (!assistantText) setStatus('Thinking…', true);
+        }
         const content = delta?.content;
         const text = Array.isArray(content)
           ? content.map(part => part?.text || '').join('')
@@ -219,8 +507,10 @@
           if (!assistantText) setStatus('Writing reply…', true);
           assistantText += text;
           assistantNode.body.textContent = assistantText;
-          scrollToBottom();
         }
+        if (event.timings || event.usage) renderReplyStats();
+        renderContext();
+        if (follow) scrollToBottom();
         return false;
       }
       let assistantNode;
@@ -280,15 +570,19 @@
         assistantNode = makeMessage('assistant');
         assistantNode.article.classList.add('pending');
         assistantText = '';
+        reasoningText = '';
+        replyStats = {};
+        currentTurnCommitted = false;
         clearError();
         setStatus(`Waiting for ${modelSelect.value}…`, true);
         controller = new AbortController();
         setPending(true);
+        let followOnFinish = false;
         try {
           const response = await fetch('/v1/chat/completions', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
-            body: JSON.stringify({ model: modelSelect.value, messages: history, stream: true }),
+            body: JSON.stringify({ model: modelSelect.value, messages: history, stream: true, stream_options: { include_usage: true }, timings_per_token: true }),
             signal: controller.signal
           });
           if (!response.ok) {
@@ -301,8 +595,10 @@
           await readEvents(response);
           if (assistantText) history.push({ role: 'assistant', content: assistantText });
           if (!assistantText) assistantNode.body.textContent = 'The model ended without a text response.';
+          followOnFinish = isNearBottom();
           setStatus('Response complete');
         } catch (error) {
+          followOnFinish = isNearBottom();
           if (error.name === 'AbortError') {
             assistantNode.article.classList.remove('pending');
             if (!assistantText) assistantNode.body.textContent = 'Generation stopped.';
@@ -317,10 +613,11 @@
           }
         } finally {
           assistantNode.article.classList.remove('pending');
+          commitTurnTotals();
           controller = null;
           setPending(false);
-          promptEl.focus();
-          scrollToBottom();
+          if (document.activeElement === send || document.activeElement === document.body) promptEl.focus({ preventScroll: true });
+          if (followOnFinish) scrollToBottom();
         }
       }
       form.addEventListener('submit', event => {
@@ -344,13 +641,25 @@
         history = [];
         messagesEl.replaceChildren();
         intro.hidden = false;
+        clearCurrentContext();
+        totals = { promptTokens: 0, completionTokens: 0 };
+        replyStats = null;
+        currentTurnCommitted = true;
+        renderContext();
+        contextPinnedOpen = false;
+        setContextOpen(false);
         clearError();
         promptEl.value = '';
         resizePrompt();
         setStatus('New conversation');
-        promptEl.focus();
+        promptEl.focus({ preventScroll: true });
       });
-      modelSelect.addEventListener('change', () => setStatus(`Using ${modelSelect.value}`));
+      modelSelect.addEventListener('change', () => {
+        clearCurrentContext();
+        replyStats = null;
+        renderContext();
+        setStatus(`Using ${modelSelect.value}`);
+      });
       void loadModels();
     })();
   </script>
