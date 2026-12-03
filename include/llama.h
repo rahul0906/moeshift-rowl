@@ -990,6 +990,18 @@ extern "C" {
     // No-op if the context has no MoE experts. Rebuilds the decode graph.
     LLAMA_API void llama_set_moe_lookahead_prefetch_depth(struct llama_context * ctx, int32_t depth);
     LLAMA_API int32_t llama_get_moe_lookahead_prefetch_depth(const struct llama_context * ctx);
+    // Select the physical expert bank for a bounded multi-row verification call.
+    // `use_windows` selects per-layer decode windows; false selects the shared bank.
+    LLAMA_API int32_t llama_get_moe_verification_max_rows(const struct llama_context * ctx, bool use_windows);
+    LLAMA_API void llama_set_moe_verification(struct llama_context * ctx, bool enabled, bool use_windows);
+    // Commit demand votes for the retained prefix of the last verification call. Pass 0
+    // when target inputs will be replayed through ordinary decoding.
+    LLAMA_API void llama_finish_moe_verification(struct llama_context * ctx, int32_t retained_rows);
+
+    // Suppress protected-cache frequency updates and lookahead prefetch while
+    // rebuilding serial state from already-counted speculative rows. Resident-hit
+    // placement and expert allocation remain active; model computation is unchanged.
+    LLAMA_API void llama_set_moe_replay_vote_suppression(struct llama_context * ctx, bool enabled);
 
     // After a finished generation: drop the MoE expert window's Metal buffers and
     // host pages. Next llama_decode rewraps automatically. No-op without experts.
@@ -1002,6 +1014,12 @@ extern "C" {
     // transition only re-publishes the slot mappings (no I/O). No-op without a experts / table.
     // Must be called while no decode is in flight (e.g. after the vision encoder is unloaded).
     LLAMA_API void llama_moe_prewarm_experts(struct llama_context * ctx);
+
+    // Print one stderr summary line for the request that just finished (no-op unless
+    // LLAMA_MOE_SUMMARY=1). Pass the request token counts and the peak worker footprint
+    // measured by the server. The engine reports its own expert-cache counters.
+    LLAMA_API void llama_moe_print_expert_summary(struct llama_context * ctx,
+            int32_t prompt_tokens, int32_t decode_tokens, uint64_t footprint_bytes);
 
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()

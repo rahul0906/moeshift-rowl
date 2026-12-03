@@ -2221,7 +2221,9 @@ int32_t llama_model::moe_prefetch_slots() const {
     }
     const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH");
     int32_t k = d ? atoi(d) : 8;
-    return std::max(0, std::min(k, 64));
+    // Keep this in sync with lookahead_expert_prefetch::kMaxDepth: reserving more
+    // staging slots than the reader can use only wastes expert-cache memory.
+    return std::max(0, std::min(k, 16));
 }
 
 const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tensor_name) const {

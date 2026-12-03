@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <unistd.h>
@@ -129,10 +130,39 @@ int main(int argc, char ** argv) {
     ++argv;
     worker_parent_guard parent_guard;
 
+    std::string moeshift_spec_type = "none";
+    int moeshift_spec_draft_n_max = 1;
+    int worker_argc = 1;
     for (int i = 1; i < argc; ++i) {
         const std::string option(argv[i]);
+        if (option == "--moeshift-spec-type" || option == "--moeshift-spec-draft-n-max") {
+            if (++i == argc) {
+                std::cerr << "moeshift: Missing worker option value\n";
+                return 1;
+            }
+            const std::string value(argv[i]);
+            if (option == "--moeshift-spec-type") {
+                if (value != "none" && value != "ngram-simple") {
+                    std::cerr << "moeshift: spec-type must be none or ngram-simple\n";
+                    return 1;
+                }
+                moeshift_spec_type = value;
+            } else {
+                char * end = nullptr;
+                errno = 0;
+                const long parsed = std::strtol(value.c_str(), &end, 10);
+                if (end == value.c_str() || *end != '\0' || errno != 0 || parsed < 1 || parsed > 3) {
+                    std::cerr << "moeshift: spec-draft-n-max must be in 1..3\n";
+                    return 1;
+                }
+                moeshift_spec_draft_n_max = static_cast<int>(parsed);
+            }
+            continue;
+        }
         if (option.size() <= 2 || option.substr(0, 2) != "--" ||
-            (!moeshift_model_options.count(option.substr(2)) && option != "--host" && option != "--port" && option != "--timeout")) {
+            ((!moeshift_model_options.count(option.substr(2)) || option == "--spec-type" ||
+              option == "--spec-draft-n-max") &&
+             option != "--host" && option != "--port" && option != "--timeout")) {
             std::cerr << "moeshift: Unsupported worker option: " << option << "\n";
             return 1;
         }
@@ -140,7 +170,12 @@ int main(int argc, char ** argv) {
             std::cerr << "moeshift: Missing worker option value\n";
             return 1;
         }
+        argv[worker_argc++] = argv[i - (option == "--no-mmap" ? 0 : 1)];
+        if (option != "--no-mmap") {
+            argv[worker_argc++] = argv[i];
+        }
     }
+    argc = worker_argc;
 
     common_params params;
 
@@ -154,9 +189,22 @@ int main(int argc, char ** argv) {
     // Both ordinary and SSD profiles serve one inference at a time.
     params.n_parallel = 1;
     params.hostname = "127.0.0.1";
-    setenv("LLAMA_MOE_F_NOCACHE", "0", 1);
+    // Default to the cached read path; a direct worker launch may override it.
+    if (!std::getenv("LLAMA_MOE_F_NOCACHE")) {
+        setenv("LLAMA_MOE_F_NOCACHE", "0", 1);
+    }
 
     params.speculative = {};
+    params.speculative.draft.n_max = moeshift_spec_draft_n_max;
+    params.speculative.ngram_simple.size_n = 4;
+    params.speculative.ngram_simple.size_m = 4;
+    if (moeshift_spec_type == "ngram-simple") {
+        if (params.moe_experts.empty()) {
+            std::cerr << "moeshift: spec-type ngram-simple requires moe-experts\n";
+            return 1;
+        }
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE};
+    }
     const bool streaming_experts = !params.moe_experts.empty();
 #ifdef LLAMA_LES_METAL_KEEPALIVE
     std::unique_ptr<gpu_keepalive> keepalive;
@@ -169,6 +217,11 @@ int main(int argc, char ** argv) {
         if (key < 0 || gguf_get_kv_type(metadata.get(), key) != GGUF_TYPE_STRING ||
                 !llm_arch_supports_les(llm_arch_from_string(gguf_get_val_str(metadata.get(), key)))) {
             std::cerr << "moeshift: moe-experts requires a qwen4exp, qwen35moe or inkling2_loop GGUF model\n";
+            return 1;
+        }
+        if (moeshift_spec_type == "ngram-simple" &&
+                llm_arch_from_string(gguf_get_val_str(metadata.get(), key)) != LLM_ARCH_INKLING2_LOOP) {
+            std::cerr << "moeshift: spec-type ngram-simple requires an inkling2_loop GGUF model\n";
             return 1;
         }
 #ifndef LLAMA_LES_METAL_KEEPALIVE

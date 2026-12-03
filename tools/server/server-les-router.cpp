@@ -4,6 +4,7 @@
 #include "server-models.h"
 
 #include <cpp-httplib/httplib.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
@@ -42,6 +43,16 @@ std::string scalar(const json & value) {
     require(value.is_string() || value.is_number_integer(), "Expected a string or integer");
     auto result = value.is_string() ? value.get<std::string>() : value.dump();
     require(!result.empty() && result.find('\0') == std::string::npos, "Empty value or embedded NUL");
+    return result;
+}
+
+long as_int(const json & value, const char * key) {
+    const std::string text = scalar(value);
+    char * end = nullptr;
+    errno = 0;
+    const long result = std::strtol(text.c_str(), &end, 10);
+    require(end != text.c_str() && *end == '\0' && errno == 0,
+            std::string(key) + " must be an integer");
     return result;
 }
 
@@ -112,7 +123,9 @@ struct les_worker {
 
         std::vector<std::string> args{binary, "--worker"};
         for (const auto & item : profile.at("args").items()) {
-            if (item.key() == "no-mmap") {
+            if (item.key() == "spec-type" || item.key() == "spec-draft-n-max") {
+                continue;
+            } else if (item.key() == "no-mmap") {
                 if (item.value().get<bool>()) {
                     args.push_back("--no-mmap");
                 }
@@ -122,6 +135,11 @@ struct les_worker {
                         ? resolve_path(base, item.value()) : scalar(item.value()));
             }
         }
+        const auto & model_args = profile.at("args");
+        args.insert(args.end(), {"--moeshift-spec-type",
+                model_args.contains("spec-type") ? scalar(model_args.at("spec-type")) : "none",
+                "--moeshift-spec-draft-n-max",
+                model_args.contains("spec-draft-n-max") ? scalar(model_args.at("spec-draft-n-max")) : "1"});
         args.insert(args.end(), {"--host", "127.0.0.1", "--port", std::to_string(port), "--timeout", std::to_string(timeout)});
 
         // Environment belongs to the profile; shell-level tuning must not leak into it.
@@ -139,7 +157,10 @@ struct les_worker {
                 env[item.key()] = scalar(item.value());
             }
         }
-        env["LLAMA_MOE_F_NOCACHE"] = "0";
+        // Default to the cached read path; a profile may override it for A/B runs.
+        if (env.find("LLAMA_MOE_F_NOCACHE") == env.end()) {
+            env["LLAMA_MOE_F_NOCACHE"] = "0";
+        }
         std::vector<std::string> environment;
         for (const auto & item : env) {
             environment.push_back(item.first + "=" + item.second);
@@ -184,6 +205,9 @@ void apply_overrides(json & config, int argc, char ** argv) {
             {"--moe-protected-slots", "LLAMA_MOE_PROTECTED_SLOTS"},
             {"--moe-decode-window", "LLAMA_MOE_DECODE_WINDOW"}};
         require(key.size() > 2 && key.substr(0, 2) == "--", "Expected an option");
+        require(key != "--spec-type" && key != "--spec-draft-n-max" &&
+                key.rfind("--moeshift-spec-", 0) != 0,
+                "Speculation settings must be configured in each model's JSON args");
         for (auto & profile : config.at("models")) {
             const auto env = env_options.find(key);
             if (env != env_options.end()) profile["env"][env->second] = argv[i + 1];
@@ -227,7 +251,10 @@ void validate_config(const json & config, const std::filesystem::path & base, st
     const std::set<std::string> allowed_env{
         "LLAMA_GPU_KEEPALIVE", "LLAMA_MOE_DECODE_WINDOW", "LLAMA_MOE_LOOKAHEAD_PREFETCH",
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
-        "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET"};
+        "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET",
+        "LLAMA_MOE_IO_THREADS", "LLAMA_MOE_F_NOCACHE", "LLAMA_MOE_PREFETCH_UNIFIED",
+        "LLAMA_MOE_LAYER_WINDOWS", "LLAMA_MOE_PREWARM", "LLAMA_MOE_SUMMARY",
+        "LLAMA_MOE_SWEEP", "LLAMA_MOE_HALF_LIFE", "LLAMA_MOE_PARK_WINDOW"};
     for (const auto & entry : models.items()) {
         scalar(entry.key());
         check_keys(entry.value(), {"args", "env"});
@@ -254,12 +281,108 @@ void validate_config(const json & config, const std::filesystem::path & base, st
                 scalar(arg.value());
             }
         }
+        const std::string spec_type = args.contains("spec-type") ? scalar(args.at("spec-type")) : "none";
+        require(spec_type == "none" || spec_type == "ngram-simple",
+                "spec-type must be none or ngram-simple");
+        if (args.contains("spec-draft-n-max")) {
+            require(args.at("spec-draft-n-max").is_number_integer(),
+                    "spec-draft-n-max must be an integer");
+            const long n_max = as_int(args.at("spec-draft-n-max"), "spec-draft-n-max");
+            require(n_max >= 1 && n_max <= 3, "spec-draft-n-max must be in 1..3");
+        }
+        if (spec_type != "none") {
+            require(args.contains("moe-experts"), "spec-type requires moe-experts");
+        }
         for (const auto & value : env.items()) { scalar(value.value()); }
-        if (env.contains("LLAMA_MOE_PROTECTED_SLOTS") && scalar(env.at("LLAMA_MOE_PROTECTED_SLOTS")) != "0") {
-            require(env.contains("LLAMA_MOE_DECODE_WINDOW") && scalar(env.at("LLAMA_MOE_DECODE_WINDOW")) == "12" &&
-                    env.contains("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH") && scalar(env.at("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH")) == "3" &&
-                    env.contains("LLAMA_MOE_LOOKAHEAD_PREFETCH") && scalar(env.at("LLAMA_MOE_LOOKAHEAD_PREFETCH")) == "1",
-                    "Protected LRFU cache requires decode window 12 and enabled prefetch depth 3; set protected slots to 0 to disable it");
+        const auto env_int = [&](const char * key, long fallback) -> long {
+            if (!env.contains(key)) {
+                return fallback;
+            }
+            const std::string text = scalar(env.at(key));
+            char * end = nullptr;
+            errno = 0;
+            const long value = std::strtol(text.c_str(), &end, 10);
+            require(end != text.c_str() && *end == '\0' && errno == 0,
+                    std::string(key) + " must be an integer");
+            return value;
+        };
+        // Validate the knobs that can silently waste RAM or produce a window that cannot
+        // hold one token. The engine still enforces min(expert count, 1024) capacity.
+        const long io_threads = env_int("LLAMA_MOE_IO_THREADS", 4);
+        require(io_threads >= 1 && io_threads <= 64, "LLAMA_MOE_IO_THREADS must be in 1..64");
+        const long half_life = env_int("LLAMA_MOE_HALF_LIFE", 32);
+        require(half_life >= 1 && half_life <= 1024, "LLAMA_MOE_HALF_LIFE must be in 1..1024");
+        if (env.contains("LLAMA_MOE_F_NOCACHE")) {
+            const std::string mode = scalar(env.at("LLAMA_MOE_F_NOCACHE"));
+            require(mode == "0" || mode == "1" || mode == "auto",
+                    "LLAMA_MOE_F_NOCACHE must be 0, 1 or auto");
+        }
+        if (env.contains("LLAMA_MOE_PREFETCH_UNIFIED")) {
+            const std::string mode = scalar(env.at("LLAMA_MOE_PREFETCH_UNIFIED"));
+            require(mode == "0" || mode == "1", "LLAMA_MOE_PREFETCH_UNIFIED must be 0 or 1");
+        }
+        if (env.contains("LLAMA_MOE_SUMMARY")) {
+            const std::string mode = scalar(env.at("LLAMA_MOE_SUMMARY"));
+            require(mode == "0" || mode == "1", "LLAMA_MOE_SUMMARY must be 0 or 1");
+        }
+        if (env.contains("LLAMA_MOE_PARK_WINDOW")) {
+            const std::string mode = scalar(env.at("LLAMA_MOE_PARK_WINDOW"));
+            require(mode == "0" || mode == "1", "LLAMA_MOE_PARK_WINDOW must be 0 or 1");
+        }
+        const long depth = env_int("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", 0);
+        require(depth >= 0 && depth <= 16, "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH must be in 0..16");
+        bool window_auto = false;
+        const bool window_set = env.contains("LLAMA_MOE_DECODE_WINDOW");
+        long window = 0;
+        if (window_set) {
+            const std::string value = scalar(env.at("LLAMA_MOE_DECODE_WINDOW"));
+            if (value == "auto") {
+                window_auto = true;
+            } else {
+                char * end = nullptr;
+                errno = 0;
+                window = std::strtol(value.c_str(), &end, 10);
+                require(end != value.c_str() && *end == '\0' && errno == 0 && window >= 0,
+                        "LLAMA_MOE_DECODE_WINDOW must be a nonnegative integer or auto");
+            }
+        }
+        long layer_width_max = 0;
+        if (env.contains("LLAMA_MOE_LAYER_WINDOWS")) {
+            const std::string value = scalar(env.at("LLAMA_MOE_LAYER_WINDOWS"));
+            const char * p = value.c_str();
+            while (*p) {
+                while (*p == ' ' || *p == ',') ++p;
+                if (!*p) break;
+                char * end = nullptr;
+                const long layer = std::strtol(p, &end, 10);
+                require(end != p && *end == ':', "LLAMA_MOE_LAYER_WINDOWS must look like 0:128,1:80");
+                p = end + 1;
+                const long width = std::strtol(p, &end, 10);
+                require(end != p && width >= 1 && width <= 1024,
+                        "LLAMA_MOE_LAYER_WINDOWS widths must be in 1..1024");
+                require(layer >= 0, "LLAMA_MOE_LAYER_WINDOWS layer indices must be nonnegative");
+                layer_width_max = std::max(layer_width_max, width);
+                p = end;
+            }
+            if (!window_auto) {
+                window = std::max(window, layer_width_max);
+            }
+        }
+        const long protected_slots = env_int("LLAMA_MOE_PROTECTED_SLOTS", 0);
+        require(protected_slots >= 0, "LLAMA_MOE_PROTECTED_SLOTS must be a nonnegative integer");
+        if (protected_slots > 0) {
+            require(window_auto || (window_set && window >= 1),
+                    "Protected LRFU cache requires LLAMA_MOE_DECODE_WINDOW >= 1 or auto");
+            require(depth >= 1,
+                    "Protected LRFU cache requires LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH >= 1; set protected slots to 0 to disable it");
+            if (!window_auto) {
+                // recent = decode window + prefetch staging; protected adds the rest.
+                const long capacity = args.contains("moe-prefill-bank")
+                    ? as_int(args.at("moe-prefill-bank"), "moe-prefill-bank") : 512;
+                require(protected_slots + window + depth <= capacity,
+                        "Protected LRFU cache requires protected + decode window + prefetch depth <= moe-prefill-bank ("
+                        + std::to_string(capacity) + ")");
+            }
         }
         aliases.insert(alias);
     }

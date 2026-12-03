@@ -1,11 +1,24 @@
 #pragma once
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+// Demand-score half-life in routing steps. The value was fixed at 32 in the first
+// implementation; it is an option because the optimum depends on how quickly a model's
+// routing phase changes.
+inline int les_parse_half_life(const char * value) {
+    if (!value) return 32;
+    char * end = nullptr;
+    const long steps = std::strtol(value, &end, 10);
+    if (*end || steps < 1 || steps > 1024)
+        throw std::invalid_argument("LLAMA_MOE_HALF_LIFE must be an integer in 1..1024");
+    return int(steps);
+}
 
 inline int les_parse_protected_slots(const char * value, int maximum) {
     if (!value) return 24;
@@ -18,16 +31,11 @@ inline int les_parse_protected_slots(const char * value, int maximum) {
     return int(slots);
 }
 
-inline int les_protected_slots(int maximum) {
-    const int slots = les_parse_protected_slots(std::getenv("LLAMA_MOE_PROTECTED_SLOTS"), maximum);
-    if (slots > maximum)
-        throw std::invalid_argument("default protected cache exceeds the per-layer capacity " + std::to_string(maximum));
-    return slots;
-}
 
 // Logical ownership changes; expert bytes and tensor addresses never move.
 struct les_protected_cache {
     int recent_limit = 0;
+    float decay = 0.9785720621f; // 2^(-1/32)
     std::vector<uint8_t> group; // 0 free, 1 recent, 2 protected
     std::vector<float> frequency;
     uint64_t steps = 0, protected_hits = 0, admissions = 0;
@@ -36,6 +44,8 @@ struct les_protected_cache {
     void configure(int recent, int width, int experts) {
         assert(recent > 0 && width > recent);
         recent_limit = recent;
+        const int half_life = les_parse_half_life(std::getenv("LLAMA_MOE_HALF_LIFE"));
+        decay = (float) std::pow(2.0, -1.0 / (double) half_life);
         group.assign(width, 0);
         frequency.assign(experts, 0);
     }
@@ -46,8 +56,6 @@ struct les_protected_cache {
     }
     void begin_step(const std::vector<uint8_t> & requested) {
         assert(requested.size() == frequency.size());
-        // shortcut: fixed 32-token half-life, calibrate with routing traces if workload performance requires it.
-        constexpr float decay = 0.9785720621f; // 2^(-1/32)
         for (size_t e = 0; e < frequency.size(); ++e)
             frequency[e] = decay * frequency[e] + (requested[e] ? 1.0f : 0.0f);
         ++steps;

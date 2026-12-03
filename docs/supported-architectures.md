@@ -25,6 +25,18 @@ See the [model benchmarks](../README.md#tested-models-and-benchmarks) for measur
 speed and memory use. Other models sharing these identifiers are not covered
 by those measurements.
 
+Experimental prompt lookup is available for an SSD-streamed `inkling2_loop`
+profile. HTTP tests on UD-Q2_K_XL matched serial greedy token IDs for a
+64-token code continuation during three-row verification with both the shared
+bank and decode windows. Tests on
+UD-Q4_K_XL exercised two-row decode windows and three-row shared-bank passes.
+Both quantizations exercised accepted proposals and checkpoint replay after
+forced rejection. The stability fallback can trigger on longer code edits; a
+128-token trial at two-row verification diverged at a near-tie before the
+fallback, and a three-row trial matched but replayed the committed prefix and
+ran slower than serial. See the
+[configuration reference](../configs/README.md#experimental-inkling-prompt-lookup).
+
 ## Models loaded directly from GGUF
 
 Use `moeshift` for chat and completions, or `llama-cli` / `llama-completion`
@@ -33,7 +45,7 @@ from a source build. These models do not need extracted experts.
 | Architecture / family | Verification |
 |---|---|
 | Llama and Mistral — `llama`, `llama4`, `deci`, `mistral3`, `mistral4` | Synthetic inference checked; trained models not tested |
-| Qwen — `qwen`, `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`, `qwen3next`, `qwen35` | Synthetic inference checked; trained models not tested |
+| Qwen — `qwen`, `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`, `qwen3next`, `qwen35` | Synthetic inference checked. Qwen3.5-0.8B Q4_K_M also passed a CLI smoke test and a recurrent snapshot logit comparison. |
 | Mamba and other recurrent / hybrid families — `mamba`, `mamba2`, `jamba`, `falcon-h1`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7`, `granitehybrid`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `kimi-linear` | Synthetic inference checked; trained models not tested |
 | Gemma — `gemma`, `gemma2`, `gemma3`, `gemma3n`, `gemma4` | Not tested with trained models |
 | Visual model families — `qwen2vl`, `qwen3vl`, `qwen3vlmoe`, `deepseek2-ocr`, `hunyuan_vl`, `minicpm`, `minicpm3`, `minicpm4`, `cogvlm`, `chameleon`, `paddleocr` | Not tested with trained models |

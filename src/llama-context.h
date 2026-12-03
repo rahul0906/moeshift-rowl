@@ -112,6 +112,7 @@ struct llama_context {
     void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
+    static bool abort_callback_check(void * data);
 
     void set_embeddings (bool value);
     void set_embeddings_pre_norm(bool value, bool masked);
@@ -120,8 +121,13 @@ struct llama_context {
     void set_warmup(bool value);
     void set_moe_lookahead_prefetch_depth(int32_t depth);
     int32_t get_moe_lookahead_prefetch_depth() const;
+    void set_moe_verification(bool enabled, bool use_windows);
+    void finish_moe_verification(int32_t retained_rows);
+    void set_moe_replay_vote_suppression(bool enabled);
+    int32_t get_moe_verification_max_rows(bool use_windows) const;
     void park_moe_expert_memory();
     void prewarm_moe_experts();
+    void print_moe_expert_summary(int32_t prompt_tokens, int32_t decode_tokens, uint64_t footprint_bytes);
     // 0 restores hparams top-k. Clamped to [1, hparams.n_expert_used].
     void set_n_expert_used(int32_t n);
     int32_t n_expert_used() const;
@@ -282,6 +288,8 @@ private:
 
     const llama_model & model;
     std::unique_ptr<llama_moe_slot_runtime> moe_slots;
+    bool moe_verification = false;
+    bool moe_verification_windows = false;
 
     llama_cparams cparams;
 

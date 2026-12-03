@@ -1,5 +1,7 @@
 include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 
+option(MOESHIFT_TEST_SPECULATIVE "Enable deterministic speculative decoding test hooks" OFF)
+
 # server-context containing the core server logic, used by llama-server and CLI
 
 set(TARGET server-context)
@@ -28,6 +30,11 @@ target_include_directories(${TARGET} PRIVATE ../omni)
 target_include_directories(${TARGET} PRIVATE ../omni/voxcpm2)
 target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(${TARGET} PRIVATE llama-common omni mtmd voxcpm2_runtime ${CMAKE_THREAD_LIBS_INIT})
+
+if (MOESHIFT_TEST_SPECULATIVE)
+    target_compile_definitions(${TARGET} PRIVATE MOESHIFT_TEST_SPECULATIVE)
+    target_compile_definitions(llama PRIVATE MOESHIFT_TEST_SPECULATIVE)
+endif()
 
 if (LLAMA_OPENSSL)
     find_package(OpenSSL)

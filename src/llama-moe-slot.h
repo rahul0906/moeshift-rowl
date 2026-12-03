@@ -3,6 +3,7 @@
 #include "ggml.h"
 
 #include <memory>
+#include <string>
 
 struct llama_model;
 
@@ -18,6 +19,18 @@ public:
     int  decode_window() const;
     // Shared phase boundary for graph construction and expert installation.
     int window_max_rows() const;
+    int verification_max_rows(bool use_windows) const;
+    bool verification_uses_windows() const;
+    void set_verification(bool enabled, bool use_windows);
+    void finish_verification(int retained_rows);
+    void set_replay_vote_suppression(bool enabled);
+    bool failure_pending() const;
+    std::string failure_message() const;
+    void wait_for_demand();
+    void reset_after_failure();
+#ifdef MOESHIFT_TEST_SPECULATIVE
+    void arm_test_demand_failure();
+#endif
     // 0 = off (no next-layer predict / prefetch). 1..16 = predicted experts per layer.
     // Safe between llama_decode calls; in-flight prefetch is drained first.
     void set_lookahead_prefetch_depth(int depth);
@@ -65,6 +78,11 @@ public:
     /// 调用期间不得有 decode 在飞（App：mmproj 卸载后、prefill 前）。
     void prewarm_experts();
 
+    /// Print the LLAMA_MOE_SUMMARY line for the request that just finished and start a
+    /// new accounting window. `footprint_bytes` is the peak worker footprint observed by
+    /// the server; the engine cannot measure the router process.
+    void print_summary(int32_t prompt_tokens, int32_t decode_tokens, uint64_t footprint_bytes);
+
 private:
     static void map_custom(
         ggml_tensor * dst,
@@ -79,6 +97,8 @@ private:
         int ith,
         int nth,
         void * userdata);
+
+    void record_failure(const char * message) noexcept;
 
     struct impl;
     std::unique_ptr<impl> pimpl;

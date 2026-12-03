@@ -1117,15 +1117,32 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
     this->abort_callback      = abort_callback;
     this->abort_callback_data = abort_callback_data;
 
+    // Install the context trampoline even when there is no caller cancellation hook:
+    // the MoE runtime may need to abort a CPU graph after a map callback fault.
+    ggml_abort_callback callback = &llama_context::abort_callback_check;
+    void * callback_data = this;
+    if (!this->abort_callback && !moe_slots) {
+        callback = nullptr;
+        callback_data = nullptr;
+    }
+
     for (auto & backend : backends) {
         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend.get()));
         if (reg) {
             auto * set_abort_callback_fn = (ggml_backend_set_abort_callback_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_abort_callback");
             if (set_abort_callback_fn) {
-                set_abort_callback_fn(backend.get(), this->abort_callback, this->abort_callback_data);
+                set_abort_callback_fn(backend.get(), callback, callback_data);
             }
         }
     }
+}
+
+bool llama_context::abort_callback_check(void * data) {
+    auto * ctx = static_cast<llama_context *>(data);
+    if (ctx->abort_callback && ctx->abort_callback(ctx->abort_callback_data)) {
+        return true;
+    }
+    return ctx->moe_slots && ctx->moe_slots->failure_pending();
 }
 
 void llama_context::set_embeddings(bool value) {
@@ -1176,6 +1193,12 @@ void llama_context::set_warmup(bool value) {
 
     cparams.warmup = value;
 
+#ifdef MOESHIFT_TEST_SPECULATIVE
+    if (!value && moe_slots) {
+        moe_slots->arm_test_demand_failure();
+    }
+#endif
+
     // warmups are usually with small batches, so no need to reserve
     //sched_need_reserve = true;
 }
@@ -1203,6 +1226,28 @@ int32_t llama_context::get_moe_lookahead_prefetch_depth() const {
     return moe_slots ? moe_slots->lookahead_prefetch_depth() : 0;
 }
 
+void llama_context::set_moe_verification(bool enabled, bool use_windows) {
+    if (moe_verification == enabled && (!enabled || moe_verification_windows == use_windows)) return;
+    synchronize();
+    if (moe_slots) moe_slots->set_verification(enabled, use_windows);
+    moe_verification = enabled;
+    moe_verification_windows = enabled && use_windows;
+}
+
+void llama_context::finish_moe_verification(int32_t retained_rows) {
+    if (moe_slots && moe_verification) moe_slots->finish_verification(retained_rows);
+}
+
+void llama_context::set_moe_replay_vote_suppression(bool enabled) {
+    if (!moe_slots) return;
+    synchronize();
+    moe_slots->set_replay_vote_suppression(enabled);
+}
+
+int32_t llama_context::get_moe_verification_max_rows(bool use_windows) const {
+    return moe_slots ? moe_slots->verification_max_rows(use_windows) : 0;
+}
+
 void llama_context::park_moe_expert_memory() {
     if (!moe_slots) {
         return;
@@ -1217,6 +1262,13 @@ void llama_context::prewarm_moe_experts() {
     }
     synchronize();
     moe_slots->prewarm_experts();
+}
+
+void llama_context::print_moe_expert_summary(int32_t prompt_tokens, int32_t decode_tokens, uint64_t footprint_bytes) {
+    if (!moe_slots) {
+        return;
+    }
+    moe_slots->print_summary(prompt_tokens, decode_tokens, footprint_bytes);
 }
 
 void llama_context::set_n_expert_used(int32_t n) {
@@ -1428,7 +1480,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool quiet = !moe_quiet || std::strcmp(moe_quiet, "1") == 0;
     if (moe_slots) {
         moe_slots->ensure_unparked();
-        const bool decode = ubatch.n_tokens <= uint32_t(moe_slots->window_max_rows());
+        const bool decode = moe_verification
+            ? moe_verification_windows
+            : ubatch.n_tokens <= uint32_t(moe_slots->window_max_rows());
         if (moe_slots->adaptive_phase_change(decode)) {
             ggml_backend_sched_synchronize(sched.get());
             ggml_backend_sched_reset(sched.get());
@@ -1438,8 +1492,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (!quiet && !decode && std::getenv("LLAMA_LES_DECODE_BANK"))
             fprintf(stderr, "moeshift: adaptive-batch: tokens=%u cap=%u\n", ubatch.n_tokens, cparams.n_ubatch);
     }
-    if (llm_arch_supports_les(model.arch) &&
-        moe_slots && ubatch.n_tokens <= uint32_t(moe_slots->window_max_rows())) {
+    if (llm_arch_supports_les(model.arch) && moe_slots &&
+        (moe_verification ? moe_verification_windows
+                          : ubatch.n_tokens <= uint32_t(moe_slots->window_max_rows()))) {
         size_t reserved = 0;
         for (auto * backend : backend_ptrs) reserved += ggml_backend_sched_get_buffer_size(sched.get(), backend);
         if (reserved > 512ULL*1024*1024) {
@@ -2037,7 +2092,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
-                memory->seq_rm(s, pos_min[s], -1);
+                if (!memory->seq_rm(s, pos_min[s], -1)) {
+                    LLAMA_LOG_WARN("%s: partial memory rollback failed for seq_id = %d; clearing the full sequence\n",
+                                   __func__, s);
+                    memory->seq_rm(s, -1, -1);
+                }
             }
 
             switch (status) {
@@ -2609,7 +2668,9 @@ llm_graph_params llama_context::graph_params(
         // n_tokens 本身不足以判断（单 token 的 prefill 与 decode 都是 1），
         // 所以用运行期解析出来的同一个 window_max_rows。
         /*.moe_decode_phase =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
-                                ubatch.n_tokens <= moe_slots->window_max_rows(),
+                                (moe_verification ? moe_verification_windows
+                                                  : ubatch.n_tokens <= uint32_t(moe_slots->window_max_rows())),
+        /*.moe_verification =*/ moe_verification,
         /*.cross       =*/ &cross,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
@@ -2651,6 +2712,23 @@ ggml_status llama_context::graph_compute(
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (moe_slots) {
+        // Demand reads run on persistent workers and can outlive backend submission.
+        // Join their active waves before deciding whether this graph is safe to publish.
+        moe_slots->wait_for_demand();
+    }
+    if (moe_slots && moe_slots->failure_pending()) {
+        // CPU map callbacks latch exceptions and request graph abort. Drain every backend
+        // before resetting cache ownership because a partial graph may already have
+        // queued Metal work which references the just-invalidated slot IDs.
+        ggml_backend_sched_synchronize(sched.get());
+        const std::string message = moe_slots->failure_message();
+        LLAMA_LOG_ERROR("moeshift: MoE expert operation failed: %s\n", message.c_str());
+        moe_slots->reset_after_failure();
+        moe_verification = false;
+        moe_verification_windows = false;
+        status = GGML_STATUS_FAILED;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -3867,6 +3945,22 @@ int32_t llama_get_moe_lookahead_prefetch_depth(const llama_context * ctx) {
     return ctx ? ctx->get_moe_lookahead_prefetch_depth() : 0;
 }
 
+int32_t llama_get_moe_verification_max_rows(const llama_context * ctx, bool use_windows) {
+    return ctx ? ctx->get_moe_verification_max_rows(use_windows) : 0;
+}
+
+void llama_set_moe_verification(llama_context * ctx, bool enabled, bool use_windows) {
+    if (ctx) ctx->set_moe_verification(enabled, use_windows);
+}
+
+void llama_finish_moe_verification(llama_context * ctx, int32_t retained_rows) {
+    if (ctx) ctx->finish_moe_verification(retained_rows);
+}
+
+void llama_set_moe_replay_vote_suppression(llama_context * ctx, bool enabled) {
+    if (ctx) ctx->set_moe_replay_vote_suppression(enabled);
+}
+
 void llama_moe_park_expert_memory(llama_context * ctx) {
     if (ctx) {
         ctx->park_moe_expert_memory();
@@ -3876,6 +3970,12 @@ void llama_moe_park_expert_memory(llama_context * ctx) {
 void llama_moe_prewarm_experts(llama_context * ctx) {
     if (ctx) {
         ctx->prewarm_moe_experts();
+    }
+}
+
+void llama_moe_print_expert_summary(llama_context * ctx, int32_t prompt_tokens, int32_t decode_tokens, uint64_t footprint_bytes) {
+    if (ctx) {
+        ctx->print_moe_expert_summary(prompt_tokens, decode_tokens, footprint_bytes);
     }
 }
 

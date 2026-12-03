@@ -27,11 +27,20 @@ private:
     int64_t width_of(int il) const {
         if (!dec_enabled || il < 0 || il >= (int) layer_c.size()) return 0;
         const char * unified = std::getenv("LLAMA_MOE_PREFETCH_UNIFIED");
+        // The protected tier needs a recent group plus at least one protected slot. The
+        // recent group is the configured decode window plus the prefetch staging slots;
+        // it is no longer tied to the 12 + 3 presets, so tuning can move both.
         const bool protected_cache = llm_arch_supports_les(model.arch) &&
-            std::getenv("LLAMA_LES_DECODE_BANK") && layer_c[il] == 12 && k_pf == 3 &&
-            !(unified && *unified == '0');
-        const int maximum = int(std::min<int64_t>({prefill_cap, model.hparams.n_expert, 1024})) - 15;
-        return layer_c[il] + k_pf + (protected_cache ? les_protected_slots(maximum) : 0);
+            std::getenv("LLAMA_LES_DECODE_BANK") && !(unified && *unified == '0');
+        const int64_t recent = layer_c[il] + k_pf;
+        if (!protected_cache) return recent;
+        const int maximum = int(std::min<int64_t>({prefill_cap, model.hparams.n_expert, 1024}) - recent);
+        if (maximum < 0) {
+            throw std::invalid_argument(
+                "decode window + prefetch depth exceeds the per-layer expert capacity");
+        }
+        const int protected_slots = les_parse_protected_slots(std::getenv("LLAMA_MOE_PROTECTED_SLOTS"), maximum);
+        return recent + protected_slots;
     }
     int64_t slots_for(const LLM_TN_IMPL & name) const {
         const auto it = group_slots.find(name.str());

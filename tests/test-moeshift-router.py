@@ -169,6 +169,55 @@ class RouterTest(RouterFixture):
             self.assertNotIn(key, worker["env"])
         self.assertEqual(worker["env"]["LLAMA_MOE_DECODE_WINDOW"], "2")
 
+    def test_moe_runtime_overrides(self):
+        self.stop()
+        profile = self.config["models"]["a"]
+        profile["env"].update({
+            "LLAMA_MOE_F_NOCACHE": "auto",
+            "LLAMA_MOE_IO_THREADS": 8,
+            "LLAMA_MOE_SUMMARY": 1,
+            "LLAMA_MOE_HALF_LIFE": 16,
+            "LLAMA_MOE_LAYER_WINDOWS": "0:24,1:16",
+        })
+        self.path.write_text(json.dumps(self.config))
+        self.proc = subprocess.Popen([BINARY, "--config", str(self.path)], env=dict(
+            os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+            stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                if self.request("GET", "/health")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        response = self.infer("a")
+        self.assertEqual(response["env"]["LLAMA_MOE_F_NOCACHE"], "auto")
+        self.assertEqual(response["env"]["LLAMA_MOE_IO_THREADS"], "8")
+        self.assertEqual(response["env"]["LLAMA_MOE_SUMMARY"], "1")
+        self.assertEqual(response["env"]["LLAMA_MOE_HALF_LIFE"], "16")
+        self.assertEqual(response["env"]["LLAMA_MOE_LAYER_WINDOWS"], "0:24,1:16")
+
+    def test_reject_invalid_moe_tuning(self):
+        self.stop()
+        for key, value in (("LLAMA_MOE_IO_THREADS", 0),
+                           ("LLAMA_MOE_F_NOCACHE", "sometimes"),
+                           ("LLAMA_MOE_HALF_LIFE", 0),
+                           ("LLAMA_MOE_LAYER_WINDOWS", "0-24"),
+                           ("LLAMA_MOE_DECODE_WINDOW", -1)):
+            with self.subTest(key=key):
+                profile = self.config["models"]["a"]["env"]
+                previous = profile.get(key)
+                profile[key] = value
+                self.path.write_text(json.dumps(self.config))
+                result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(key.encode(), result.stderr)
+                if previous is None:
+                    del profile[key]
+                else:
+                    profile[key] = previous
+
     def test_reject_parallel_and_external_host(self):
         for args in (("--parallel", "2"), ("--host", "0.0.0.0")):
             result = subprocess.run([BINARY, "--config", str(self.path), *args],
@@ -176,11 +225,82 @@ class RouterTest(RouterFixture):
             self.assertNotEqual(result.returncode, 0)
 
     def test_worker_rejects_speculative_options(self):
-        for option in ("--spec-type", "--model-draft", "--parallel"):
+        for option in ("--spec-type", "--spec-draft-n-max", "--model-draft", "--parallel"):
             result = subprocess.run([BINARY, "--worker", option, "none"],
                                     capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 1)
             self.assertIn(b"Unsupported worker option", result.stderr)
+
+    def test_profile_speculation_is_private_and_opt_in(self):
+        self.stop()
+        self.config["models"]["a"]["args"].update({
+            "spec-type": "ngram-simple", "spec-draft-n-max": 2,
+        })
+        self.path.write_text(json.dumps(self.config))
+        self.proc = subprocess.Popen([BINARY, "--config", str(self.path)], env=dict(
+            os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+            stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                if self.request("GET", "/health")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        worker = self.infer("a")
+        self.assertEqual(worker["args"]["--moeshift-spec-type"], "ngram-simple")
+        self.assertEqual(worker["args"]["--moeshift-spec-draft-n-max"], "2")
+        self.assertNotIn("--spec-type", worker["args"])
+        self.assertNotIn("--spec-draft-n-max", worker["args"])
+        default_worker = self.infer("b")
+        self.assertEqual(default_worker["args"]["--moeshift-spec-type"], "none")
+        self.assertEqual(default_worker["args"]["--moeshift-spec-draft-n-max"], "1")
+        self.stop()
+        self.config["models"]["a"]["args"].pop("spec-draft-n-max")
+        self.path.write_text(json.dumps(self.config))
+        self.proc = subprocess.Popen([BINARY, "--config", str(self.path)], env=dict(
+            os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+            stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                if self.request("GET", "/health")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.assertEqual(self.infer("a")["args"]["--moeshift-spec-draft-n-max"], "1")
+
+    def test_speculation_profile_validation(self):
+        self.stop()
+        profile = self.config["models"]["a"]["args"]
+        for key, value, message in (
+                ("spec-type", "draft-simple", b"spec-type must be none or ngram-simple"),
+                ("spec-draft-n-max", 0, b"spec-draft-n-max must be in 1..3"),
+                ("spec-draft-n-max", 4, b"spec-draft-n-max must be in 1..3"),
+                ("spec-draft-n-max", "2", b"spec-draft-n-max must be an integer")):
+            with self.subTest(key=key, value=value):
+                profile[key] = value
+                self.path.write_text(json.dumps(self.config))
+                result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+                del profile[key]
+        profile.pop("spec-draft-n-max", None)
+        profile["spec-type"] = "ngram-simple"
+        self.config["models"]["b"]["args"]["spec-type"] = "ngram-simple"
+        self.path.write_text(json.dumps(self.config))
+        result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"spec-type requires moe-experts", result.stderr)
+
+    def test_speculation_cli_overrides_rejected(self):
+        for option in ("--spec-type", "--spec-draft-n-max", "--moeshift-spec-type"):
+            result = subprocess.run([BINARY, "--config", str(self.path), option, "ngram-simple"],
+                                    capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"Speculation settings must be configured", result.stderr)
 
     def test_cli_overrides(self):
         self.stop()
@@ -324,6 +444,22 @@ class RouterTest(RouterFixture):
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"moe-experts requires a qwen4exp, qwen35moe or inkling2_loop", result.stderr)
+        result = subprocess.run([BINARY, "--worker", "--model", str(model),
+                                 "--moe-experts", str(self.root / "experts"),
+                                 "--moeshift-spec-type", "ngram-simple",
+                                 "--moeshift-spec-draft-n-max", "2"],
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"moe-experts requires a qwen4exp, qwen35moe or inkling2_loop", result.stderr)
+        model.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 0, 1) +
+                          string("general.architecture") + struct.pack("<I", 8) + string("qwen35moe"))
+        result = subprocess.run([BINARY, "--worker", "--model", str(model),
+                                 "--moe-experts", str(self.root / "experts"),
+                                 "--moeshift-spec-type", "ngram-simple",
+                                 "--moeshift-spec-draft-n-max", "2"],
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"spec-type ngram-simple requires an inkling2_loop GGUF model", result.stderr)
         result = subprocess.run([BINARY, "--worker", "--model", str(model)],
                                 capture_output=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)
@@ -344,7 +480,7 @@ class RouterTest(RouterFixture):
 
     def test_reject_removed_configuration(self):
         self.stop()
-        for category, key, value in (("args", "parallel", 1), ("env", "LLAMA_MOE_F_NOCACHE", 0),
+        for category, key, value in (("args", "parallel", 1),
                                      ("env", "LLAMA_MOE_PROTECTED_POLICY", "demand-lrfu")):
             with self.subTest(key=key):
                 profile = self.config["models"]["a"][category]

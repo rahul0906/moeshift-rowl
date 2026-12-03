@@ -11,7 +11,9 @@ Read [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
   Keep docs/supported-architectures.md accurate; distinguish available model
   support from behavior verified with actual models.
 - The application starts a localhost HTTP server; inference parallelism is
-  always one. Do not add alternate application modes or speculative decoding.
+  always one. Permit opt-in prompt lookup for greedy text generation on
+  SSD-streamed Inkling (`inkling2_loop`) in that server. Other speculative
+  methods, model families and alternate application modes are out of scope.
 - Runtime tuning belongs in the JSON configuration. Document supported options
   and their practical effects; avoid adding another tuning mechanism.
 - Prefer small changes, removal of redundancy and reuse of existing components.

@@ -73,6 +73,42 @@ the files when done. Pass a reference `llama-completion` executable as a second
 argument to compare deterministic output against upstream. Synthetic checks
 verify execution, not trained-model quality or performance.
 
+### Inkling prompt lookup verification
+
+To compare exact greedy token IDs, build a test executable with
+`-DMOESHIFT_TEST_SPECULATIVE=ON`. Prepare and verify one Inkling GGUF expert
+pack, then define two JSON profiles for the same model and pack. Set
+`spec-type` to `ngram-simple` in the candidate profile. The harness checks
+buffered and streamed HTTP responses and uses a compile-gated fixture to force
+full acceptance, no proposals and rejection at each configured position.
+
+```sh
+cmake -S . -B build -DMOESHIFT_TEST_SPECULATIVE=ON
+cmake --build build --target moeshift -j 8
+python3 tests/test-moeshift-speculative.py build/bin/moeshift \
+  "$SERIAL_PROFILE" "$LOOKUP_PROFILE" "$RESULT_DIR"
+```
+
+Use `--bank shared` or `--bank windows` to assert which bank was used. Set
+`--width` if the window capacity limits proposals below the configured maximum.
+The default correctness prompt is the repeated-checksum panel, whose greedy
+margins stay clear of batched rounding. Pass `--prompt` for another workload; a
+near-tie can legitimately fall back, and arbitrary prompts remain a
+qualification question. After a cancelled stream the harness repeats a
+cache-enabled request and compares it against a serial control with the same
+cache and checkpoint settings, because incremental prompt splits do not
+reproduce a cold `cache_prompt: false` run on Inkling.
+Set `MOESHIFT_TEST_SPECULATIVE_LOGITS=1` with the test executable to compare
+the two highest raw logits at the first eight output positions in the logs.
+Values greater than one set the number of output positions to log.
+`--pairs 6 --tokens 128 --prompt /path/to/workload.txt` measures
+ordinary prompt lookup with interleaved serial controls. It records effective
+profiles, server logs, wall time, per-chunk delivery times, footprint, disk
+activity and paired speed ratios. For a speed comparison, use a serial control
+whose expert-cache environment matches the candidate's slot budget; compare the
+stock profile as a separate pair. Use the default
+`-DMOESHIFT_TEST_SPECULATIVE=OFF` for release builds.
+
 `tests/test-kv-state-compat.hex` contains one baseline M-RoPE cell (position 5,
 spatial x=7/y=11, sequence 0) and F32 K/V rows. It was accepted and reproduced
 byte-for-byte by upstream `96bbf61`; the regression test covers whole-context

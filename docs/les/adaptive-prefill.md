@@ -18,7 +18,9 @@ Edit the model configuration in `~/.config/moeshift/config.json`:
 The three `args` entries also accept CLI overrides with the corresponding
 `--` names. Runtime tuning is read from JSON, not inherited shell exports.
 The SSD presets use window 12 and prefetch depth 3, with 24 protected slots
-for Qwen and 6 for Inkling. See [protected decode cache](protected-decode-cache.md).
+for Qwen and 6 for Inkling. These are defaults, not a fixed combination; the
+window, depth and protected tier can be retuned within the capacity rules in
+[protected decode cache](protected-decode-cache.md).
 
 ## Execution and phase transitions
 
@@ -46,6 +48,15 @@ for the new phase. During decode, the unused shared-bank ranges are released;
 the decode windows and protected cache stay active. Virtual
 addresses stay reserved while discarded host pages become reusable by macOS.
 The next prefill restores the shared-bank ranges before using them.
+
+After a response completes, the server parks the decode windows: the Metal
+wrappers and host pages are dropped and the next decode re-wraps them. Before
+the next prompt, if `LLAMA_MOE_PREWARM` names a table and the windows are cold,
+the server reads that table into the decode windows during the idle interval.
+The prefill bank is physically separate, so those reads survive prefill and the
+phase transition only re-publishes the mappings. Without a table the windows
+start cold, as before. Set `LLAMA_MOE_PARK_WINDOW=0` to keep the decode windows
+resident between turns instead of parking them.
 
 Expert execution uses the common Metal phase identifiers in
 `ggml/src/ggml-metal/ggml-metal-impl.h`: `ALL` (0), `RESIDENT` (1), and

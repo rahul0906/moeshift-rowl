@@ -20,10 +20,19 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cmath>
 #include <exception>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <filesystem>
 #include <utility>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#else
+#include <sys/resource.h>
+#endif
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -37,6 +46,26 @@
 using json = nlohmann::ordered_json;
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+constexpr float SPECULATIVE_STABILITY_MARGIN = 0.125f;
+
+// Physical footprint of this worker. The server samples it after each decode so the
+// per-request summary can report the peak the engine itself cannot see.
+static uint64_t moe_current_footprint_bytes() {
+#ifdef __APPLE__
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &info, &count) == KERN_SUCCESS) {
+        return (uint64_t) info.phys_footprint;
+    }
+    return 0;
+#else
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        return (uint64_t) usage.ru_maxrss * 1024;
+    }
+    return 0;
+#endif
+}
 
 // ── 投机受理探针（诊断，默认关闭）────────────────────────────────────────────
 //
@@ -52,6 +81,84 @@ static bool spec_probe_on() {
     }();
     return on;
 }
+
+static float speculative_raw_top_two_margin(
+        llama_context * ctx, const llama_vocab * vocab, int32_t row, bool ignore_eos,
+        llama_token * best_token = nullptr) {
+    if (best_token) {
+        *best_token = LLAMA_TOKEN_NULL;
+    }
+    const float * logits = llama_get_logits_ith(ctx, row);
+    if (!logits) {
+        return 0.0f;
+    }
+
+    float best = -std::numeric_limits<float>::infinity();
+    float second = best;
+    llama_token best_id = LLAMA_TOKEN_NULL;
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    for (llama_token token = 0; token < n_vocab; ++token) {
+        if (ignore_eos && llama_vocab_is_eog(vocab, token)) {
+            continue;
+        }
+        const float value = logits[token];
+        if (std::isnan(value) || value == std::numeric_limits<float>::infinity()) {
+            return 0.0f;
+        }
+        if (value == -std::numeric_limits<float>::infinity()) {
+            continue;
+        }
+        if (value > best) {
+            second = best;
+            best = value;
+            best_id = token;
+        } else if (value > second) {
+            second = value;
+        }
+    }
+
+    if (best_token) {
+        *best_token = best_id;
+    }
+    return std::isfinite(second) ? best - second : std::numeric_limits<float>::infinity();
+}
+
+#ifdef MOESHIFT_TEST_SPECULATIVE
+static void spec_test_log_logits(llama_context * ctx, const llama_vocab * vocab, int32_t row,
+                                int32_t output_index, const char * phase) {
+    static const int output_limit = [] {
+        const char * value = std::getenv("MOESHIFT_TEST_SPECULATIVE_LOGITS");
+        if (!value) {
+            return 0;
+        }
+        const int requested = std::atoi(value);
+        return requested > 1 ? requested : 8;
+    }();
+    if (output_index >= output_limit) {
+        return;
+    }
+    const float * logits = llama_get_logits_ith(ctx, row);
+    if (!logits) {
+        return;
+    }
+    float best = -std::numeric_limits<float>::infinity();
+    float second = best;
+    llama_token best_id = LLAMA_TOKEN_NULL;
+    const int32_t vocab_size = llama_vocab_n_tokens(vocab);
+    for (llama_token token = 0; token < vocab_size; ++token) {
+        const float value = logits[token];
+        if (value > best) {
+            second = best;
+            best = value;
+            best_id = token;
+        } else {
+            second = std::max(second, value);
+        }
+    }
+    fprintf(stderr, "[spec-logits] phase=%s output=%d token=%d best=%g second=%g margin=%g\n",
+            phase, output_index, best_id, best, second, best - second);
+}
+#endif
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
@@ -84,6 +191,11 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
+    common_prompt_checkpoint spec_reference_ckpt;
+    llama_tokens spec_reference_tokens;
+    bool spec_reference_valid = false;
+    bool spec_serial_fallback = false;
+    std::string spec_serial_fallback_reason;
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -95,6 +207,9 @@ struct server_slot {
 
     // generation props
     int32_t n_ctx       = 0;  // context size per slot
+    int32_t spec_draft_n_max = 0;
+    bool les_prompt_lookup = false;
+    bool spec_use_windows = false;
     int32_t n_keep      = 0;
     int32_t n_decoded   = 0;
     int32_t n_remaining = -1;
@@ -170,6 +285,12 @@ struct server_slot {
         prompt.tokens.clear();
     }
 
+    void clear_spec_reference() {
+        spec_reference_ckpt.clear();
+        spec_reference_tokens.clear();
+        spec_reference_valid = false;
+    }
+
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
 
@@ -195,6 +316,16 @@ struct server_slot {
     // Speculative decoding stats
     int32_t n_draft_total = 0;      // Total draft tokens generated
     int32_t n_draft_accepted = 0;   // Draft tokens actually accepted
+    int32_t n_spec_attempts = 0;
+    int32_t n_spec_no_match = 0;
+    int32_t n_spec_verify_rows = 0;
+    int32_t n_spec_window_rows = 0;
+    int32_t n_spec_shared_rows = 0;
+    int32_t n_spec_replay_rows = 0;
+    size_t spec_checkpoint_bytes = 0;
+    double spec_checkpoint_ms = 0.0;
+    double spec_replay_ms = 0.0;
+    std::vector<int32_t> spec_accept_by_pos;
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
@@ -209,11 +340,14 @@ struct server_slot {
         stopping_word  = "";
         n_sent_text    = 0;
 
-        if (can_speculate()) {
+        if (spec) {
             spec_draft.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
+        clear_spec_reference();
+        spec_serial_fallback = false;
+        spec_serial_fallback_reason.clear();
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
@@ -221,6 +355,16 @@ struct server_slot {
         // clear speculative decoding stats
         n_draft_total = 0;
         n_draft_accepted = 0;
+        n_spec_attempts = 0;
+        n_spec_no_match = 0;
+        n_spec_verify_rows = 0;
+        n_spec_window_rows = 0;
+        n_spec_shared_rows = 0;
+        n_spec_replay_rows = 0;
+        spec_checkpoint_bytes = 0;
+        spec_checkpoint_ms = 0.0;
+        spec_replay_ms = 0.0;
+        spec_accept_by_pos.clear();
 
         task_prev = std::move(task);
         task.reset();
@@ -304,8 +448,51 @@ struct server_slot {
         return state != SLOT_STATE_IDLE;
     }
 
+    bool can_speculate(const server_task & request) const {
+        if (!spec || !les_prompt_lookup) {
+            return spec != nullptr;
+        }
+        if (spec_serial_fallback) {
+            return false;
+        }
+
+        const auto & sampling = request.params.sampling;
+        const bool text_completion = request.type == SERVER_TASK_TYPE_COMPLETION || request.type == SERVER_TASK_TYPE_INFILL;
+        const bool has_temperature_sampler = std::find(
+                sampling.samplers.begin(), sampling.samplers.end(), COMMON_SAMPLER_TYPE_TEMPERATURE) != sampling.samplers.end();
+        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx_tgt));
+        const bool allowed_logit_bias = std::all_of(
+                sampling.logit_bias.begin(), sampling.logit_bias.end(), [&](const llama_logit_bias & bias) {
+                    return sampling.ignore_eos && std::isinf(bias.bias) && bias.bias < 0.0f &&
+                           llama_vocab_is_eog(vocab, bias.token);
+                });
+        const bool allowed_samplers = std::all_of(
+                sampling.samplers.begin(), sampling.samplers.end(), [](common_sampler_type sampler) {
+                    return sampler == COMMON_SAMPLER_TYPE_PENALTIES ||
+                           sampler == COMMON_SAMPLER_TYPE_DRY ||
+                           sampler == COMMON_SAMPLER_TYPE_TOP_N_SIGMA ||
+                           sampler == COMMON_SAMPLER_TYPE_TOP_K ||
+                           sampler == COMMON_SAMPLER_TYPE_TYPICAL_P ||
+                           sampler == COMMON_SAMPLER_TYPE_TOP_P ||
+                           sampler == COMMON_SAMPLER_TYPE_MIN_P ||
+                           sampler == COMMON_SAMPLER_TYPE_XTC ||
+                           sampler == COMMON_SAMPLER_TYPE_TEMPERATURE;
+                });
+        return text_completion && sampling.temp <= 0.0f && sampling.n_probs == 0 &&
+               sampling.dynatemp_range == 0.0f && sampling.xtc_probability == 0.0f &&
+               sampling.mirostat == 0 && sampling.adaptive_target < 0.0f &&
+               sampling.typ_p == 1.0f && sampling.top_n_sigma < 0.0f &&
+               allowed_samplers && allowed_logit_bias && sampling.penalty_repeat == 1.0f &&
+               sampling.penalty_freq == 0.0f && sampling.penalty_present == 0.0f &&
+               sampling.dry_multiplier == 0.0f &&
+               sampling.grammar.empty() && !sampling.grammar_lazy && sampling.grammar_triggers.empty() &&
+               sampling.reasoning_budget_tokens < 0 && has_temperature_sampler &&
+               !request.params.chat_parser_params.parse_tool_calls &&
+               !request.params.post_sampling_probs;
+    }
+
     bool can_speculate() const {
-        return !!spec;
+        return task && can_speculate(*task);
     }
 
     void add_token(const completion_token_output & token) {
@@ -317,7 +504,7 @@ struct server_slot {
         generated_token_probs.push_back(token);
     }
 
-    int get_n_draft_max() const {
+    int get_n_draft_max() {
         GGML_ASSERT(task);
 
         if (!can_speculate()) {
@@ -333,9 +520,28 @@ struct server_slot {
             n_draft_max = std::min(n_draft_max, n_remaining - 1);
         }
 
+        if (les_prompt_lookup) {
+            // Keep the anchor and all proposals in one microbatch and one bank.
+            n_draft_max = std::min(n_draft_max, (int32_t) llama_n_batch(ctx_tgt) - 1);
+            n_draft_max = std::min(n_draft_max, (int32_t) llama_n_ubatch(ctx_tgt) - 1);
+
+            const int32_t window_rows = llama_get_moe_verification_max_rows(ctx_tgt, true);
+            spec_use_windows = window_rows >= 2;
+            const int32_t verify_rows = spec_use_windows
+                    ? window_rows
+                    : llama_get_moe_verification_max_rows(ctx_tgt, false);
+            n_draft_max = std::min(n_draft_max, verify_rows - 1);
+            n_draft_max = std::min(n_draft_max, spec_draft_n_max);
+        }
+
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
+    }
+
+    llama_state_seq_flags spec_checkpoint_flags() const {
+        return LLAMA_STATE_SEQ_FLAGS_ON_DEVICE |
+            (les_prompt_lookup ? LLAMA_STATE_SEQ_FLAGS_NONE : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
     }
 
     void update_batch(llama_batch & batch) {
@@ -380,6 +586,13 @@ struct server_slot {
             t_token_generation = (ggml_time_us() - t_start_generation) / 1e3;
 
             state = SLOT_STATE_IDLE;
+
+            // An unfinished LES speculative request can leave batched target
+            // state behind. Never let a cancelled request save that prefix.
+            if (les_prompt_lookup && spec_reference_valid) {
+                prompt_clear(false);
+                clear_spec_reference();
+            }
 
             // do not keep context of the child slots - the parent's context is enough
             if (task->is_child()) {
@@ -702,9 +915,20 @@ private:
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
     int32_t n_swa;
     bool inkling_expert_streaming = false;
+    bool moe_summary_enabled = false;
+    uint64_t moe_peak_footprint = 0;
 
     // slots / clients
     std::vector<server_slot> slots;
+
+#ifdef MOESHIFT_TEST_SPECULATIVE
+    llama_tokens test_spec_trace_tokens;
+    int32_t test_spec_reject_index = -1;
+    int32_t test_spec_fail_after_verify = 0;
+    int32_t test_spec_verify_count = 0;
+    bool test_spec_rejection_used = false;
+    bool test_spec_verify_failure_used = false;
+#endif
 
     int trace = 0;
     int slots_debug = 0;
@@ -775,6 +999,41 @@ private:
         SRV_INF("loading model '%s'\n", params.model.path.c_str());
 
         params_base = params;
+
+#ifdef MOESHIFT_TEST_SPECULATIVE
+        test_spec_trace_tokens.clear();
+        test_spec_reject_index = -1;
+        test_spec_fail_after_verify = 0;
+        test_spec_verify_count = 0;
+        test_spec_rejection_used = false;
+        test_spec_verify_failure_used = false;
+        if (const char * trace_path = std::getenv("MOESHIFT_TEST_SPECULATIVE_TRACE")) {
+            std::ifstream trace_file(trace_path);
+            if (!trace_file) {
+                SRV_ERR("failed to open speculative test trace '%s'\n", trace_path);
+                return false;
+            }
+            try {
+                json trace;
+                trace_file >> trace;
+                test_spec_trace_tokens = trace.at("tokens").get<llama_tokens>();
+                test_spec_reject_index = trace.value("reject_index", -1);
+                test_spec_fail_after_verify = trace.value("fail_after_verify", 0);
+                if (test_spec_reject_index < -1 || test_spec_reject_index > 2) {
+                    SRV_ERR("invalid speculative test reject_index: %d\n", test_spec_reject_index);
+                    return false;
+                }
+                if (test_spec_fail_after_verify < 0) {
+                    SRV_ERR("invalid speculative test fail_after_verify: %d\n", test_spec_fail_after_verify);
+                    return false;
+                }
+                SRV_INF("loaded speculative test trace with %zu token IDs\n", test_spec_trace_tokens.size());
+            } catch (const std::exception & e) {
+                SRV_ERR("invalid speculative test trace: %s\n", e.what());
+                return false;
+            }
+        }
+#endif
 
         std::string & mmproj_path = params_base.mmproj.path;
         bool has_mmproj = !mmproj_path.empty();
@@ -1102,6 +1361,10 @@ private:
             slot.ctx_dft = ctx_dft.get();
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot;
+            slot.spec_draft_n_max = params_base.speculative.draft.n_max;
+            slot.les_prompt_lookup = params_base.n_parallel == 1 && inkling_expert_streaming &&
+                params_base.speculative.types.size() == 1 &&
+                params_base.speculative.types.front() == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -1224,6 +1487,9 @@ private:
         });
 
         metrics.init();
+
+        const char * moe_summary = std::getenv("LLAMA_MOE_SUMMARY");
+        moe_summary_enabled = moe_summary && *moe_summary && std::strcmp(moe_summary, "0") != 0;
 
         if (params_base.cache_idle_slots) {
             if (!params_base.kv_unified) {
@@ -1532,6 +1798,11 @@ private:
 
         // initialize samplers
         if (task.need_sampling()) {
+#ifdef MOESHIFT_TEST_SPECULATIVE
+            test_spec_rejection_used = false;
+            test_spec_verify_count = 0;
+            test_spec_verify_failure_used = false;
+#endif
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
             } catch (std::exception & e) {
@@ -1547,7 +1818,7 @@ private:
             backend_sampling &= task.params.sampling.backend_sampling;
 
             // TODO: speculative decoding requires multiple samples per batch - not supported yet
-            backend_sampling &= !(slot.can_speculate());
+            backend_sampling &= !(slot.can_speculate(task));
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             backend_sampling &= !need_pre_sample_logits;
@@ -1824,6 +2095,9 @@ private:
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
 
         res->verbose           = slot.task->params.verbose;
+#ifdef MOESHIFT_TEST_SPECULATIVE
+        res->verbose          |= slot.task->params.return_tokens;
+#endif
         res->res_type          = slot.task->params.res_type;
         res->oaicompat_model   = slot.task->params.oaicompat_model;
         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
@@ -1843,6 +2117,13 @@ private:
 
     void send_final_response(server_slot & slot) {
         auto res = std::make_unique<server_task_result_cmpl_final>();
+
+        // The verified batched state may contain inputs that were not committed
+        // serially. Invalidate it before reporting cached-token count or parking.
+        if (slot.les_prompt_lookup && slot.spec_reference_valid) {
+            slot.prompt_clear(true);
+            slot.clear_spec_reference();
+        }
 
         res->id      = slot.task->id;
         res->id_slot = slot.id;
@@ -1877,6 +2158,9 @@ private:
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
 
         res->verbose           = slot.task->params.verbose;
+#ifdef MOESHIFT_TEST_SPECULATIVE
+        res->verbose          |= slot.task->params.return_tokens;
+#endif
         res->stream            = slot.task->params.stream;
         res->include_usage     = slot.task->params.include_usage;
         res->res_type          = slot.task->params.res_type;
@@ -1900,6 +2184,31 @@ private:
         }
 
         res->generation_params = slot.task->params; // copy the parameters
+
+        if (moe_summary_enabled) {
+            std::string accept_by_position;
+            for (size_t i = 0; i < slot.spec_accept_by_pos.size(); ++i) {
+                if (i > 0) {
+                    accept_by_position += ',';
+                }
+                accept_by_position += std::to_string(slot.spec_accept_by_pos[i]);
+            }
+            fprintf(stderr,
+                    "[spec-summary] task=%d enabled=%d eligible=%d fallback=%s attempts=%d no_match=%d proposals=%d accepted=%d verify_rows=%d windows=%d shared=%d replay_rows=%d checkpoint_bytes=%zu checkpoint_ms=%.2f replay_ms=%.2f accept_by_position=[%s]\n",
+                    slot.task->id, spec != nullptr, slot.spec_serial_fallback || slot.can_speculate(),
+                    slot.spec_serial_fallback ? slot.spec_serial_fallback_reason.c_str() :
+                    (spec && !slot.can_speculate() ? "serial-ineligible" : "none"), slot.n_spec_attempts,
+                    slot.n_spec_no_match, slot.n_draft_total, slot.n_draft_accepted,
+                    slot.n_spec_verify_rows, slot.n_spec_window_rows, slot.n_spec_shared_rows,
+                    slot.n_spec_replay_rows, slot.spec_checkpoint_bytes,
+                    slot.spec_checkpoint_ms, slot.spec_replay_ms, accept_by_position.c_str());
+            llama_moe_print_expert_summary(ctx_tgt, slot.task->n_tokens(), slot.n_decoded,
+                moe_peak_footprint);
+        }
+        // The turn is over. Drop the decode windows' Metal wrappers and host pages;
+        // the next llama_decode re-wraps automatically and the next prefill can warm
+        // them again from the prewarm table.
+        llama_moe_park_expert_memory(ctx_tgt);
 
         queue_results.send(std::move(res));
     }
@@ -2154,6 +2463,10 @@ private:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
+                            if (moe_summary_enabled && slot.task->need_sampling()) {
+                                llama_moe_print_expert_summary(ctx_tgt, slot.task->n_tokens(), slot.n_decoded,
+                                                             moe_peak_footprint);
+                            }
                             slot.release();
                             break;
                         }
@@ -2525,6 +2838,84 @@ private:
         return (int32_t) n_added;
     }
 
+    bool restore_les_serial_reference(server_slot & slot, const char * reason) {
+        if (!slot.les_prompt_lookup || !slot.spec_reference_valid || params_base.n_parallel != 1 ||
+            ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL || slot.prompt.tokens.has_mtmd) {
+            return false;
+        }
+
+        const llama_tokens current = slot.prompt.tokens.get_text_tokens();
+        if (current.size() != slot.prompt.tokens.size() || current.size() < slot.spec_draft.size() + 1) {
+            return false;
+        }
+
+        // update_batch appended the anchor and proposals to prompt.tokens. Drop
+        // proposals and the not-yet-evaluated anchor from the serial replay; the
+        // next ordinary server iteration will evaluate that anchor exactly once.
+        const size_t committed_before_anchor = current.size() - slot.spec_draft.size() - 1;
+        if (committed_before_anchor < slot.spec_reference_tokens.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < slot.spec_reference_tokens.size(); ++i) {
+            if (current[i] != slot.spec_reference_tokens[i]) {
+                return false;
+            }
+        }
+
+        const auto & reference = slot.spec_reference_ckpt;
+        reference.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        common_context_seq_rm(ctx_tgt, slot.id, reference.pos_max + 1, -1);
+        slot.prompt.tokens.clear();
+        slot.prompt.tokens.insert(slot.spec_reference_tokens);
+
+        const int64_t replay_start_us = ggml_time_us();
+        bool replay_ok = true;
+        size_t replay_rows = 0;
+        {
+            struct replay_vote_suppression_guard {
+                llama_context * ctx;
+                explicit replay_vote_suppression_guard(llama_context * ctx) : ctx(ctx) {
+                    llama_set_moe_replay_vote_suppression(ctx, true);
+                }
+                ~replay_vote_suppression_guard() {
+                    llama_set_moe_replay_vote_suppression(ctx, false);
+                }
+            } vote_guard(ctx_tgt);
+
+            for (size_t i = slot.spec_reference_tokens.size(); i < committed_before_anchor; ++i) {
+                common_batch_clear(batch);
+                common_batch_add(batch, current[i], slot.prompt.tokens.pos_next(), { slot.id }, false);
+                const int ret = llama_decode(ctx_tgt, batch);
+                metrics.on_decoded(slots);
+                moe_peak_footprint = std::max(moe_peak_footprint, moe_current_footprint_bytes());
+                if (ret != 0) {
+                    replay_ok = false;
+                    break;
+                }
+                slot.prompt.tokens.push_back(current[i]);
+                replay_rows++;
+            }
+        }
+        const double replay_ms = (ggml_time_us() - replay_start_us) / 1000.0;
+        slot.n_spec_replay_rows += (int32_t) replay_rows;
+        slot.spec_replay_ms += replay_ms;
+        if (!replay_ok) {
+            return false;
+        }
+
+        slot.spec_draft.clear();
+        slot.spec_i_batch.clear();
+        slot.spec_ckpt.clear();
+        slot.spec_serial_fallback = true;
+        slot.spec_serial_fallback_reason = reason;
+        slot.clear_spec_reference();
+        slot.i_batch = -1;
+
+        SLT_WRN(slot, "speculative fallback (%s); switching this request to serial decode, replayed %zu committed inputs in %.2f ms\n",
+                reason, replay_rows, replay_ms);
+        return true;
+    }
+
     void update_slots() {
         // check if all slots are idle
         {
@@ -2693,6 +3084,76 @@ private:
             common_speculative_draft(spec.get());
         }
 
+        for (auto * slot_ptr : drafting) {
+            slot_ptr->n_spec_attempts++;
+        }
+
+#ifdef MOESHIFT_TEST_SPECULATIVE
+        if (std::getenv("MOESHIFT_TEST_SPECULATIVE_TRACE")) {
+            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+            for (auto * slot_ptr : drafting) {
+                auto & slot = *slot_ptr;
+                if (!slot.les_prompt_lookup) {
+                    continue;
+                }
+                slot.spec_draft.clear();
+
+                const size_t start = std::min<size_t>((size_t) std::max(0, slot.n_decoded), test_spec_trace_tokens.size());
+                const size_t count = std::min<size_t>((size_t) std::max(0, slot.get_n_draft_max()),
+                                                      test_spec_trace_tokens.size() - start);
+                slot.spec_draft.insert(slot.spec_draft.end(), test_spec_trace_tokens.begin() + start,
+                                       test_spec_trace_tokens.begin() + start + count);
+
+                for (const llama_token token : slot.spec_draft) {
+                    if (token < 0 || token >= n_vocab) {
+                        SRV_ERR("speculative test trace token %d is outside vocabulary size %d\n", token, n_vocab);
+                        slot.spec_draft.clear();
+                        break;
+                    }
+                }
+
+                if (!test_spec_rejection_used && test_spec_reject_index >= 0 &&
+                    (size_t) test_spec_reject_index < slot.spec_draft.size()) {
+                    const size_t reject_idx = (size_t) test_spec_reject_index;
+                    llama_token wrong = slot.spec_draft[reject_idx] == 0 ? 1 : 0;
+                    if (wrong >= n_vocab) {
+                        wrong = (slot.spec_draft[reject_idx] + 1) % n_vocab;
+                    }
+                    slot.spec_draft[reject_idx] = wrong;
+                    test_spec_rejection_used = true;
+                }
+            }
+        }
+#endif
+
+        for (auto * slot_ptr : drafting) {
+            auto & slot = *slot_ptr;
+            if (!slot.les_prompt_lookup || slot.spec_reference_valid || slot.spec_draft.empty() ||
+                params_base.n_parallel != 1 || ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                slot.prompt.tokens.has_mtmd) {
+                continue;
+            }
+
+            slot.spec_reference_tokens = slot.prompt.tokens.get_text_tokens();
+            slot.spec_reference_ckpt.update_pos(
+                    slot.prompt.n_tokens(),
+                    llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
+                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+            const int64_t t_reference_start = ggml_time_us();
+            slot.spec_reference_ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            slot.spec_checkpoint_ms += (ggml_time_us() - t_reference_start) / 1000.0;
+            slot.spec_checkpoint_bytes += llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            slot.spec_reference_valid = !slot.spec_reference_ckpt.data_tgt.empty();
+            SLT_INF(slot, "captured serial stability reference (%zu tokens, %zu bytes)\n",
+                    slot.spec_reference_tokens.size(), slot.spec_reference_ckpt.data_tgt.size());
+        }
+
+        for (auto * slot_ptr : drafting) {
+            if (slot_ptr->spec_draft.empty()) {
+                slot_ptr->n_spec_no_match++;
+            }
+        }
+
         // make checkpoints if needed
         for (auto * slot_ptr : drafting) {
             auto & slot = *slot_ptr;
@@ -2724,7 +3185,10 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                    const int64_t t_checkpoint_start = ggml_time_us();
+                    ckpt.update_tgt(ctx_tgt, slot.id, slot.spec_checkpoint_flags());
+                    slot.spec_checkpoint_ms += (ggml_time_us() - t_checkpoint_start) / 1000.0;
+                    slot.spec_checkpoint_bytes += llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -2784,6 +3248,12 @@ private:
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.t_start_process_prompt = ggml_time_us();
                         slot.t_start_generation = 0;
+                        moe_peak_footprint = 0;
+
+                        // Warm the decode windows before the prompt read so the first
+                        // generated token finds its experts resident. No-op without a
+                        // prewarm table or after a warm turn that was not parked.
+                        llama_moe_prewarm_experts(ctx_tgt);
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
@@ -3328,6 +3798,15 @@ private:
         }
 
         int32_t i_next = 0;
+        bool verification_active = false;
+        bool verification_bank_uses_windows = false;
+        auto finish_verification = [&](int32_t retained_rows) {
+            if (verification_active) {
+                llama_finish_moe_verification(ctx_tgt, retained_rows);
+                llama_set_moe_verification(ctx_tgt, false, verification_bank_uses_windows);
+                verification_active = false;
+            }
+        };
 
         // process the created batch of tokens
         for (int32_t i = 0; i < batch.n_tokens; i = i_next) {
@@ -3349,11 +3828,132 @@ private:
                 batch.logits   + i,
             };
 
-            const int ret = llama_decode(ctx_tgt, batch_view);
+            bool is_speculative_verification = false;
+            bool verify_windows = false;
+            for (const auto & slot : slots) {
+                if (!slot.les_prompt_lookup || slot.spec_i_batch.empty()) {
+                    continue;
+                }
+                const bool includes_verify_row = std::any_of(
+                        slot.spec_i_batch.begin(), slot.spec_i_batch.end(),
+                        [i, n_tokens](int32_t index) { return index >= i && index < i + n_tokens; });
+                if (includes_verify_row) {
+                    if (!is_speculative_verification) {
+                        verify_windows = slot.spec_use_windows;
+                    } else {
+                        GGML_ASSERT(verify_windows == slot.spec_use_windows);
+                    }
+                    is_speculative_verification = true;
+                }
+            }
+
+            if (is_speculative_verification) {
+                for (auto & slot : slots) {
+                    if (!slot.les_prompt_lookup || slot.spec_i_batch.empty()) {
+                        continue;
+                    }
+                    const int32_t rows_in_call = (int32_t) std::count_if(
+                            slot.spec_i_batch.begin(), slot.spec_i_batch.end(),
+                            [i, n_tokens](int32_t index) { return index >= i && index < i + n_tokens; });
+                    if (rows_in_call == 0) {
+                        continue;
+                    }
+                    slot.n_spec_verify_rows += rows_in_call;
+                    if (slot.spec_use_windows) {
+                        slot.n_spec_window_rows += rows_in_call;
+                    } else {
+                        slot.n_spec_shared_rows += rows_in_call;
+                    }
+                }
+            }
+
+            int ret;
+            if (is_speculative_verification) {
+                GGML_ASSERT(!verification_active || verification_bank_uses_windows == verify_windows);
+                if (!verification_active) {
+                    verification_bank_uses_windows = verify_windows;
+                    llama_set_moe_verification(ctx_tgt, true, verify_windows);
+                    verification_active = true;
+                }
+            }
+            ret = llama_decode(ctx_tgt, batch_view);
 
             metrics.on_decoded(slots);
+            moe_peak_footprint = std::max(moe_peak_footprint, moe_current_footprint_bytes());
+
+#ifdef MOESHIFT_TEST_SPECULATIVE
+            if (ret == 0 && is_speculative_verification && test_spec_fail_after_verify > 0 &&
+                !test_spec_verify_failure_used) {
+                test_spec_verify_count++;
+                if (test_spec_verify_count == test_spec_fail_after_verify) {
+                    test_spec_verify_failure_used = true;
+                    ret = -1;
+                    SRV_WRN("test fixture forced speculative verification failure at round %d\n",
+                            test_spec_verify_count);
+                }
+            }
+#endif
 
             if (ret != 0) {
+                if (is_speculative_verification) {
+                    finish_verification(0);
+
+                    bool recovered = false;
+                    bool failed_request = false;
+                    for (auto & slot : slots) {
+                        if (slot.spec_i_batch.empty()) {
+                            continue;
+                        }
+
+                        if (slot.les_prompt_lookup) {
+                            if (restore_les_serial_reference(slot, "verification-failure")) {
+                                common_batch_clear(batch);
+                                batch_is_embd = false;
+                                slot.update_batch(batch);
+                                i_next = i;
+                                recovered = true;
+                                SRV_WRN("%s", "speculative verification failed; restored serial prefix and queued the anchor for serial retry\n");
+                            } else {
+                                send_error(slot, "Failed to restore serial state after speculative verification failure.");
+                                slot.prompt_clear(true);
+                                slot.clear_spec_reference();
+                                slot.release();
+                                failed_request = true;
+                            }
+                            continue;
+                        }
+
+                        if (slot.spec_ckpt.empty()) {
+                            continue;
+                        }
+
+                        const auto & ckpt = slot.spec_ckpt;
+                        ckpt.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                        common_context_seq_rm(ctx_tgt, slot.id, ckpt.pos_max + 1, -1);
+                        if (ctx_dft) {
+                            ckpt.load_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                            common_context_seq_rm(ctx_dft.get(), slot.id, ckpt.pos_max + 1, -1);
+                        }
+
+                        slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                        slot.spec_draft.clear();
+                        slot.spec_i_batch.clear();
+                        common_batch_clear(batch);
+                        batch_is_embd = false;
+                        slot.update_batch(batch);
+                        i_next = i;
+                        recovered = true;
+                        SRV_WRN("speculative verification failed (ret=%d); retrying the committed anchor serially\n", ret);
+                    }
+
+                    if (recovered) {
+                        continue;
+                    }
+                    if (failed_request) {
+                        break;
+                    }
+                }
+
                 {
                     std::string err;
 
@@ -3448,6 +4048,7 @@ private:
             //    }
             //}
             if (!common_speculative_process(spec.get(), batch_view)) {
+                finish_verification(0);
                 SRV_ERR("%s", "failed to process speculative batch\n");
 
                 // TODO: handle error
@@ -3528,6 +4129,22 @@ private:
                 }
 
                 const int tok_idx = slot.i_batch - i;
+#ifdef MOESHIFT_TEST_SPECULATIVE
+                spec_test_log_logits(slot.ctx_tgt, vocab, tok_idx, slot.n_decoded, "serial");
+#endif
+
+                if (slot.les_prompt_lookup && slot.spec_reference_valid &&
+                    speculative_raw_top_two_margin(
+                            slot.ctx_tgt, vocab, tok_idx, slot.task->params.sampling.ignore_eos) <
+                        SPECULATIVE_STABILITY_MARGIN) {
+                    if (restore_les_serial_reference(slot, "stability-margin")) {
+                        continue;
+                    }
+                    send_error(slot, "Failed to restore serial state after an ambiguous speculative row.");
+                    slot.prompt_clear(true);
+                    slot.release();
+                    continue;
+                }
 
                 llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
 
@@ -3582,21 +4199,77 @@ private:
                 GGML_ASSERT(n_draft > 0);
 
                 // verify and try to accept the draft
+                bool state_replayed = false;
                 {
-                    // save the sampler sampler state in case we need to restore it
-                    common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
-
+                    common_sampler_ptr previous_sampler;
+                    if (!slot.les_prompt_lookup) {
+                        previous_sampler.reset(common_sampler_clone(slot.smpl.get()));
+                    }
                     GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
+#ifdef MOESHIFT_TEST_SPECULATIVE
+                    for (size_t row = 0; row < slot.spec_i_batch.size(); ++row) {
+                        spec_test_log_logits(slot.ctx_tgt, vocab, slot.spec_i_batch[row], slot.n_decoded + (int32_t) row, "verify");
+                    }
+#endif
+                    if (!slot.les_prompt_lookup) {
+                        slot.n_spec_verify_rows += (int32_t) n_draft + 1;
+                        if (slot.spec_use_windows) {
+                            slot.n_spec_window_rows += (int32_t) n_draft + 1;
+                        } else {
+                            slot.n_spec_shared_rows += (int32_t) n_draft + 1;
+                        }
+                    }
+                    bool ambiguous_row = false;
+                    if (slot.les_prompt_lookup && slot.spec_reference_valid) {
+                        for (size_t row = 0; row < slot.spec_i_batch.size(); ++row) {
+                            llama_token greedy_token = LLAMA_TOKEN_NULL;
+                            if (speculative_raw_top_two_margin(
+                                        slot.ctx_tgt, vocab, slot.spec_i_batch[row],
+                                        slot.task->params.sampling.ignore_eos, &greedy_token) <
+                                SPECULATIVE_STABILITY_MARGIN) {
+                                ambiguous_row = true;
+                                break;
+                            }
+                            // Later rows are discarded after the first greedy
+                            // mismatch, so their margins cannot affect this output.
+                            if (row < slot.spec_draft.size() && greedy_token != slot.spec_draft[row]) {
+                                break;
+                            }
+                        }
+                    }
+                    if (ambiguous_row) {
+                        finish_verification(0);
+                        if (restore_les_serial_reference(slot, "stability-margin")) {
+                            continue;
+                        }
+                        send_error(slot, "Failed to restore serial state after an ambiguous speculative row.");
+                        slot.prompt_clear(true);
+                        slot.release();
+                        continue;
+                    }
                     auto accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
                     slot.spec_i_batch.clear();
 
                     GGML_ASSERT(accepted.size() >= 1);
 
-                    if (spec_probe_on()) {
-                        fprintf(stderr, "[spec] draft=%zu acc=%zu\n", n_draft, accepted.size() - 1);
+                    bool print_spec_probe = spec_probe_on();
+#ifdef MOESHIFT_TEST_SPECULATIVE
+                    print_spec_probe = true;
+#endif
+                    if (print_spec_probe) {
+                        fprintf(stderr, "[spec] draft=%zu acc=%zu rows=%zu bank=%s\n",
+                                n_draft, accepted.size() - 1, n_draft + 1,
+                                slot.spec_use_windows ? "windows" : "shared");
                     }
 
                     const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+
+                    if (slot.spec_accept_by_pos.size() < n_draft) {
+                        slot.spec_accept_by_pos.resize(n_draft, 0);
+                    }
+                    for (size_t k = 0; k + 1 < accepted.size(); ++k) {
+                        slot.spec_accept_by_pos[k]++;
+                    }
 
                     const bool use_ckpt_tgt =
                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
@@ -3609,29 +4282,62 @@ private:
                                 SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                             }
 
-                            // partial acceptance is not supported by the context -> truncate the draft and restore the state
-                            slot.spec_draft = std::move(accepted);
-
                             const auto & ckpt = slot.spec_ckpt;
-
                             SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                            {
-                                ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
-
-                                common_context_seq_rm(slot.ctx_tgt, slot.id, ckpt.pos_max + 1, -1);
-                            }
+                            // The verifier may have overwritten recurrent state or
+                            // sliding-window KV beyond the committed prefix. Restore
+                            // the full target state, then replay only its retained
+                            // input rows. The correction remains the next anchor.
+                            finish_verification(0);
+                            ckpt.load_tgt(slot.ctx_tgt, slot.id, slot.spec_checkpoint_flags());
+                            common_context_seq_rm(slot.ctx_tgt, slot.id, ckpt.pos_max + 1, -1);
 
                             if (slot.ctx_dft) {
                                 ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
-
                                 common_context_seq_rm(slot.ctx_dft, slot.id, ckpt.pos_max + 1, -1);
                             }
 
                             slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                            slot.smpl = std::move(smpl_save);
 
-                            continue;
+                            if (!slot.les_prompt_lookup) {
+                                slot.spec_draft = std::move(accepted);
+                                slot.smpl = std::move(previous_sampler);
+                                continue;
+                            }
+
+                            llama_tokens replay_tokens = { slot.sampled };
+                            replay_tokens.insert(replay_tokens.end(), accepted.begin(), accepted.end() - 1);
+                            const int64_t replay_start_us = ggml_time_us();
+                            bool replay_ok = true;
+                            size_t replayed_rows = 0;
+                            for (const llama_token token : replay_tokens) {
+                                common_batch_clear(batch);
+                                common_batch_add(batch, token, slot.prompt.tokens.pos_next(), { slot.id }, false);
+                                const int replay_ret = llama_decode(ctx_tgt, batch);
+                                metrics.on_decoded(slots);
+                                moe_peak_footprint = std::max(moe_peak_footprint, moe_current_footprint_bytes());
+                                if (replay_ret != 0) {
+                                    replay_ok = false;
+                                    break;
+                                }
+                                slot.prompt.tokens.push_back(token);
+                                replayed_rows++;
+                            }
+
+                            const double replay_ms = (ggml_time_us() - replay_start_us) / 1000.0;
+                            slot.n_spec_replay_rows += (int32_t) replayed_rows;
+                            slot.spec_replay_ms += replay_ms;
+                            SLT_DBG(slot, "replayed %zu/%zu committed speculative input rows in %.2f ms\n",
+                                    replayed_rows, replay_tokens.size(), replay_ms);
+                            if (!replay_ok) {
+                                send_error(slot, "Failed to replay committed speculative prefix.");
+                                slot.prompt_clear(true);
+                                slot.clear_spec_reference();
+                                slot.release();
+                                continue;
+                            }
+                            state_replayed = true;
                         }
                     }
 
@@ -3639,7 +4345,14 @@ private:
                         SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                     }
 
+#ifdef MOESHIFT_TEST_SPECULATIVE
+                    const bool test_trace_active = slot.les_prompt_lookup && std::getenv("MOESHIFT_TEST_SPECULATIVE_TRACE") != nullptr;
+                    if (!test_trace_active) {
+                        common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                    }
+#else
                     common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+#endif
 
                     slot.spec_draft = std::move(accepted);
                 }
@@ -3654,8 +4367,10 @@ private:
                 slot.n_draft_accepted += ids.size() - 1;
 
                 // add accepted tokens to the prompt
-                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
-                slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+                if (!state_replayed) {
+                    slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+                    slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+                }
 
                 slot.sampled = ids.back(); // last accepted token
                 SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
@@ -3665,6 +4380,7 @@ private:
                     common_context_seq_rm(slot.ctx_dft, slot.id, slot.prompt.tokens.pos_next(), -1);
                 }
 
+                bool stopped_inside_block = false;
                 for (size_t i = 0; i < ids.size(); ++i) {
                     completion_token_output result;
 
@@ -3677,13 +4393,27 @@ private:
                     slot.n_decoded += 1;
 
                     if (!process_token(result, slot)) {
+                        const bool left_unemitted_suffix = i + 1 < ids.size();
+                        finish_verification(left_unemitted_suffix ? 0 : (int32_t) ids.size());
+                        if (slot.les_prompt_lookup && left_unemitted_suffix) {
+                            // A stop inside an accepted block leaves target
+                            // inputs beyond the public prefix. Invalidate that
+                            // request's reusable state before the next cache save.
+                            slot.prompt_clear(true);
+                            slot.clear_spec_reference();
+                        }
                         slot.print_timings();
                         send_final_response(slot);
                         metrics.on_prediction(slot);
                         slot.release();
+                        stopped_inside_block = true;
 
                         break;
                     }
+                }
+
+                if (!stopped_inside_block) {
+                    finish_verification((int32_t) ids.size());
                 }
 
                 slot.print_timings_tg();
@@ -3692,6 +4422,7 @@ private:
             }
         }
 
+        finish_verification(0);
         SRV_DBG("%s", "run slots completed\n");
     }
 

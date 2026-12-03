@@ -94,7 +94,8 @@ Model file paths resolve relative to the configuration file.
 Command-line settings apply to every configured model. The JSON configuration is the
 single source of runtime tuning: shell variables starting with `LLAMA_`, `GGML_`,
 `LES_` and `MB_` are not inherited by inference workers. Parallelism is fixed to
-1; external hosts and speculative-decoding options are rejected.
+1 and the server accepts localhost addresses. Prompt lookup is configured per
+model in JSON.
 
 Set `"timeout": 1200` at the JSON root to allow up to 20 minutes of HTTP
 read/write inactivity. `--timeout 1200` overrides this value. This is not a total
@@ -105,9 +106,12 @@ before the first SSE chunk (including prompt processing) and during later pauses
 without data. A stream that keeps sending data can run longer than the timeout. Clients may have shorter timeouts
 of their own. The separate model-loading deadline remains 600 seconds.
 
-The SSD presets use a 12-slot decode window and prediction depth 3.
-Positive protected slots require that combination with prefetch enabled.
-The policy scores actual router demand with a 32-step half-life.
+The SSD presets use a 12-slot decode window and prediction depth 3, but those
+are defaults rather than a fixed combination. Positive protected slots require a
+decode window of at least one slot (or `auto`), a prefetch depth of at least one
+and `protected + decode window + prefetch depth <= moe-prefill-bank` (the engine
+also caps it by expert count and 1024). The policy scores actual router demand;
+`LLAMA_MOE_HALF_LIFE` sets its half-life in steps (default 32).
 
 | Setting | Default and purpose |
 |---|---|
@@ -122,6 +126,8 @@ The policy scores actual router demand with a 32-step half-life.
 | `args.n-gpu-layers`, `args.flash-attn` | `99`, `on`; expert execution requires Metal |
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` KV quantization; the Qwen4Exp indexer stores keys only |
 | `args.no-mmap` | `true` for explicit reads of model weights |
+| `args.spec-type` | `none` (default) for serial decoding. `ngram-simple` enables experimental prompt lookup for an `inkling2_loop` model with a matching `moe-experts` pack. |
+| `args.spec-draft-n-max` | Maximum proposals per verification pass (`1` by default when enabled, range `1`–`3`). The worker lowers it when the context, output budget, microbatch or expert cache has less room. |
 | `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer |
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `24` additional protected slots for Qwen and `6` for Inkling. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH` | `1`; enable predictive expert reads |
@@ -129,12 +135,59 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; overlap prefill reads with computation |
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
+| `env.LLAMA_MOE_IO_THREADS` | `4` parallel expert reads per layer wave. Sweep 1, 2, 4, 8 and 16 when the storage queue, not the drive, is the limit. |
+| `env.LLAMA_MOE_F_NOCACHE` | `0`; `auto` bypasses the page cache in prefill and uses it in decode, `1` bypasses it always. Leave at `0` unless storage measurements show page-cache pressure. |
+| `env.LLAMA_MOE_PREFETCH_UNIFIED` | `1` shares one LRU window between prefetch and demand; `0` partitions them and is only an A/B control. |
+| `env.LLAMA_MOE_LAYER_WINDOWS` | Per-layer decode window widths, e.g. `0:200,1:96`; unlisted layers use `LLAMA_MOE_DECODE_WINDOW`. Generate it with [plan_expert_cache.py](../scripts/les/plan_expert_cache.py) from a `LLAMA_MOE_SWEEP` trace. |
+| `env.LLAMA_MOE_SWEEP` | File path for a routing trace (`L<layer> E:... P:...` per decode step, `P<layer> E:...` per prefill) used by the planner. Diagnostic only; unset for normal runs. |
+| `env.LLAMA_MOE_PREWARM` | File path for a static expert prewarm table, one layer per line. The server reads it before a prompt when the decode windows are cold. Generate it with the planner. |
+| `env.LLAMA_MOE_SUMMARY` | `1` writes one `moe-summary:` stderr line per finished request with per-phase miss/byte/hit counts, prefetch counters, `pmgmt`, pread latency, achieved parallelism, cache bytes and peak footprint. `0` (default) disables it. |
+| `env.LLAMA_MOE_HALF_LIFE` | `32` demand-score half-life in routing steps; valid range 1–1024. |
+| `env.LLAMA_MOE_PARK_WINDOW` | `1` releases the decode windows' Metal wrappers and host pages after each response; `0` keeps them resident between turns. |
+
+### Experimental Inkling prompt lookup
+
+Add `"spec-type": "ngram-simple"` and `"spec-draft-n-max": 1` to the
+`args` of a prepared Inkling profile to opt in. The worker copies a continuation
+after a matching four-token sequence in the request's history and verifies the
+proposals with the target model. Requests with stochastic sampling, grammar or
+tool constraints, token logprobs, repetition penalties, or custom logit bias
+use serial decoding. Greedy requests also use serial steps when the history
+contains no suitable match. A close score
+after a batched pass triggers serial replay and disables lookup for the rest
+of that request. Multi-row Metal arithmetic can differ from single-row decode,
+so greedy parity has been tested for specific models and prompts.
+
+`cache_prompt` is not a parity control on Inkling. Its hybrid memory forces a
+full prompt re-evaluation when a cache entry is loaded, and with
+`ctx-checkpoints` enabled the cache-enabled prompt is split before the final
+tokens. That split can change greedy output relative to a cold
+`cache_prompt: false` request. Compare continuations only against a serial
+request with the same cache and checkpoint settings; the verification harness
+does this.
+
+An Inkling row can demand eight different experts per layer visit. A verification
+pass includes the previous emitted token, so one proposal can require 16 experts
+per visit. A recent tier with at least 16 usable slots across all windows can
+use the decode windows. A stock Inkling profile uses the shared prefill bank for
+its verification passes. Wider windows increase memory use or take slots away
+from the protected tier. The preset ships with serial decoding enabled. See the
+[experiment plan](../docs/les/speculative-decoding-plan.md) for proposed profiles
+and measurement criteria, and [theory and measurements](../docs/les/THEORY.md)
+for the measured crossover. No performance profile is recommended yet: a
+stability fallback can replay the committed prefix on longer code edits.
+
+### Overrides
 
 Use the argument names as CLI overrides (`--ctx-size`, `--threads`, etc.).
 `--no-mmap true/false` overrides its JSON boolean. Cache overrides are
 `--moe-decode-window` and `--moe-protected-slots`. Other environment entries are
-set in the model configuration. Stop with Ctrl-C. The worker, its readers and the GPU
-keepalive terminate with the server, including after a forced server exit.
+set in the model configuration. Set the two `spec-*` entries in JSON. The settings above are the complete allowlist:
+shell-level `LLAMA_*`, `GGML_*`, `LES_*` and `MB_*` variables are still filtered
+out, so tuning stays in JSON. See [instrumentation](../docs/les/instrumentation.md)
+for the diagnostic modes and the experiment procedure. Stop with Ctrl-C. The
+worker, its readers and the GPU keepalive terminate with the server, including
+after a forced server exit.
 
 The installed template is `share/moeshift/moeshift.json`. Guided setup writes only the selected model configuration. Manual setup copies both example model configurations and prints the config location. File paths in the generated model configuration are absolute. Downloaded GGUFs and experts live under `~/.moeshift/models/<model-id>/`; local GGUFs stay in place.
 

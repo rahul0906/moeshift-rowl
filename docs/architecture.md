@@ -52,8 +52,9 @@ they do not replace selected experts or remove required computation. Expert
 preparation preserves the original quantized weight bytes.
 
 The supported application boundary is macOS on Apple Silicon with Metal and
-localhost HTTP access. Inference parallelism is fixed to one; speculative
-decoding is not part of the MoEShift execution settings.
+localhost HTTP access. Inference parallelism is fixed to one. An SSD-streamed
+Inkling profile can opt in to experimental four-token prompt lookup for greedy
+text requests in the existing worker.
 
 ## 2. Component model
 
@@ -184,6 +185,24 @@ representation. Cache ownership continues to use the underlying slot IDs.
 Resident and missing phases populate the corresponding selected-expert output
 positions. Outputs are combined before routing weights and the final reduction
 are applied, retaining the selected-expert ordering.
+
+### Prompt lookup verification
+
+An eligible Inkling request uses a suffix of four token IDs to look up earlier
+text in its history. A pass with `K` proposals evaluates `K + 1` causal target
+rows, starting with the previously emitted token. The worker publishes the
+matched prefix followed by the target's correction or bonus token. Inkling's
+attention cache and per-visit convolution state are checkpointed before the
+pass. On rejection, the worker restores the checkpoint and replays the retained
+inputs. When the top target scores are close, the worker restores its serial
+reference checkpoint, replays the committed prefix and finishes the request
+with serial decoding.
+
+The worker marks verification calls explicitly. Where every decode window can
+hold the worst-case union of routed experts, verification uses those windows
+with lookahead paused. Narrower profiles use the shared prefill bank. The Metal
+graph consumes the target's original expert order after the required weights
+are ready. See the [configuration reference](../configs/README.md#experimental-inkling-prompt-lookup).
 
 The phase vocabulary is shared across scheduling and execution:
 
@@ -340,4 +359,7 @@ memory and GPU behavior. The repository README presents measured benchmarks;
 [configuration](../configs/README.md) describes supported controls. Detailed
 runtime topics are covered in [adaptive prefill](les/adaptive-prefill.md),
 [protected decode cache](les/protected-decode-cache.md), and
-[GPU keepalive](les/gpu-keepalive.md).
+[GPU keepalive](les/gpu-keepalive.md). The measurement hooks and the
+experiment procedure are described in
+[instrumentation](les/instrumentation.md); machine numbers and the published
+baseline are kept in [theory and measurements](les/THEORY.md).

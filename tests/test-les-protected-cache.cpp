@@ -1,8 +1,12 @@
 #include "../src/llama-moe-protected-cache.h"
 #include <cmath>
+#include <cstdlib>
+#include <condition_variable>
 #include <iostream>
+#include <mutex>
 #include <random>
 #include <set>
+#include <thread>
 
 static void test_capacity(int protected_slots) {
     les_protected_cache cache;
@@ -40,8 +44,25 @@ static void test_capacity(int protected_slots) {
         const int pending = install(100 + random() % 400, {});
         slots[ids[pending]] = -1;
         ids[pending] = -2;
+        std::mutex ready_mutex;
+        std::condition_variable ready_cv;
+        bool release_read = false;
+        std::thread delayed_read([&] {
+            std::unique_lock<std::mutex> lock(ready_mutex);
+            ready_cv.wait(lock, [&] { return release_read; });
+            ids[pending] = 500;
+            slots[500] = pending;
+        });
+        assert(cache.miss(ids, ages, {}, {}) != pending);
         install(511, {});
         assert(ids[pending] == -2);
+        {
+            std::lock_guard<std::mutex> lock(ready_mutex);
+            release_read = true;
+        }
+        ready_cv.notify_one();
+        delayed_read.join();
+        slots[500] = -1;
         ids[pending] = -1;
         cache.reconcile(ids);
         assert(cache.count(1) <= 15 && cache.count(2) <= protected_slots);
@@ -107,6 +128,39 @@ static void test_demand_lrfu() {
     for (float f : cache.frequency) assert(f == 0);
 }
 
+static void test_disjoint_verification_union() {
+    les_protected_cache cache;
+    cache.configure(16, 21, 64);
+    std::vector<int32_t> ids(21), slots(64, -1);
+    std::vector<uint64_t> ages(21, 0);
+    for (int slot = 0; slot < 21; ++slot) {
+        ids[slot] = slot;
+        slots[slot] = slot;
+        cache.group[slot] = slot < 16 ? 1 : 2;
+        ages[slot] = slot + 1;
+    }
+
+    // Two rows with eight disjoint experts each occupy the guaranteed recent demand tier.
+    std::vector<uint8_t> requested(64, 0);
+    for (int row = 0; row < 2; ++row)
+        for (int k = 0; k < 8; ++k) requested[21 + row*8 + k] = 1;
+    cache.begin_step(requested);
+    for (int expert = 21; expert < 37; ++expert) {
+        const int slot = cache.miss(ids, ages, requested, {});
+        assert(slot >= 0);
+        if (ids[slot] >= 0) slots[ids[slot]] = -1;
+        ids[slot] = expert;
+        slots[expert] = slot;
+    }
+    for (int expert = 21; expert < 37; ++expert) assert(slots[expert] >= 0 && ids[slots[expert]] == expert);
+
+    // A seventeenth disjoint expert can exhaust recent victims while protected slots remain.
+    requested[37] = 1;
+    cache.begin_step(requested);
+    assert(cache.miss(ids, ages, requested, {}) == -1);
+    assert(cache.count(2) > 0);
+}
+
 int main() {
     assert(les_parse_protected_slots(nullptr, 497) == 24);
     assert(les_parse_protected_slots("0", 497) == 0);
@@ -117,7 +171,27 @@ int main() {
         catch (const std::invalid_argument &) { rejected = true; }
         assert(rejected);
     }
+    assert(les_parse_half_life(nullptr) == 32);
+    assert(les_parse_half_life("16") == 16);
+    assert(les_parse_half_life("1024") == 1024);
+    for (const char * invalid : {"", "0", "-1", "1x", "1025"}) {
+        bool rejected = false;
+        try { (void) les_parse_half_life(invalid); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        assert(rejected);
+    }
+    {
+        setenv("LLAMA_MOE_HALF_LIFE", "16", 1);
+        les_protected_cache cache;
+        cache.configure(2, 4, 4);
+        std::vector<uint8_t> requested(4, 0);
+        cache.frequency[0] = 1.0f;
+        for (int i = 0; i < 16; ++i) cache.begin_step(requested);
+        assert(std::abs(cache.frequency[0] - 0.5f) < 0.0001f);
+        unsetenv("LLAMA_MOE_HALF_LIFE");
+    }
     for (int slots : {1, 23, 32, 64}) test_capacity(slots);
     test_demand_lrfu();
-    std::cout << "Protected cache invariants passed at 1, 23, 32 and 64 slots; demand LRFU accounting and phase change passed\n";
+    test_disjoint_verification_union();
+    std::cout << "Protected cache invariants passed; disjoint verification capacity, delayed slot readiness and demand LRFU accounting passed\n";
 }

@@ -15,16 +15,20 @@ Configure it inside the model configuration's `env` object in
 ```
 
 These are model configuration entries, not shell exports. The router isolates workers from
-inherited tuning variables. Positive protected slots require window 12,
-prefetch enabled and depth 3. Set protected slots to `0` to disable the
+inherited tuning variables. The example above uses the preset values, not a required
+combination: positive protected slots require a decode window of at least one slot (or
+`auto`), a prefetch depth of at least one, and
+`protected + decode window + prefetch depth <= capacity`, where capacity is the smaller of
+the prefill bank, the expert count and 1024. Set protected slots to `0` to disable the
 protected tier. The CLI override is `--moe-protected-slots N`.
 
 ## Slot ownership
 
-Each enabled layer or loop visit budgets **15 recent slots** (12 decode + 3
-prefetch). The Qwen presets add **24 protected slots** and the Inkling preset
-adds **6 protected slots**. Recent and protected are logical groups. Promotion
-and demotion change metadata without moving expert weights or tensor addresses.
+Each enabled layer or loop visit budgets a **recent group** of
+`decode window + prefetch depth` slots. The Qwen presets use 12 + 3 = 15 recent
+slots and add 24 protected slots; the Inkling preset uses 15 recent and 6
+protected slots. Recent and protected are logical groups. Promotion and
+demotion change metadata without moving expert weights or tensor addresses.
 
 - A recent hit updates recency.
 - A protected hit promotes the expert to recent, demoting the oldest eligible
@@ -42,8 +46,8 @@ publication. Phase changes synchronize readers and GPU work before invalidating
 mappings and score history.
 
 With the Inkling 2 Mini preset, 48 visits use 24 decode windows. Each block
-inside the loop uses a single window with 45 recent and 18 protected slots.
-Other blocks use 21 slots each. The
+inside the loop uses a single window with 45 recent and 18 protected slots
+(three visits' recent groups). Other blocks use 21 slots each. The
 pooled window combines the visits' budgets, capped at the smaller of the prefill
 bank and expert count. An expert loaded by one visit is immediately available
 to the next visit to that block. The asynchronous reader fetches missing
@@ -55,22 +59,31 @@ Each visit keeps its own attention and convolution state.
 Before slot assignment, each layer or loop visit updates one score per expert:
 
 ```text
-score[expert] = 2^(-1/32) * score[expert] + is_requested[expert]
+score[expert] = 2^(-1/half_life) * score[expert] + is_requested[expert]
 ```
 
 Every expert selected by the actual router receives one vote, whether hit or
-miss. Prefetch alone adds no votes. The fixed half-life is 32 updates, or 32
-visits to a shared loop window. A vote retains 1/16 of its weight after 128 updates.
-This adapts the recency-weighted
-frequency idea from [LRFU](https://www.openu.ac.il/home/wiseman/2os/lru/lrfu.pdf)
-to protected admission and eviction. It does not change expert selection,
-weights or precision. The half-life is not a measured optimum for every workload.
+miss. Prefetch alone adds no votes. The default half-life is 32 updates, or 32
+visits to a shared loop window; `LLAMA_MOE_HALF_LIFE` accepts 1–1024 and is the
+option to sweep when a workload's routing phase changes faster or slower. A
+vote retains 1/16 of its weight after 128 updates at the default. This adapts
+the recency-weighted frequency idea from
+[LRFU](https://www.openu.ac.il/home/wiseman/2os/lru/lrfu.pdf) to protected
+admission and eviction. It does not change expert selection, weights or
+precision. 32 is not a measured optimum for every workload.
+
+The half-life and the window configuration are reported with the measured hit
+and miss counts in the `LLAMA_MOE_SUMMARY` line, so a sweep can be judged from
+the same record as its throughput. See [instrumentation](instrumentation.md).
 
 ## Capacity and memory
 
-The protected-slot limit is `min(prefill bank, expert count, 1024) - 15`.
-With the example prefill banks, valid values are 0–497 for Flash Next,
-0–241 for Qwen3.6 and 0–113 for Inkling 2 Mini. Invalid capacities are rejected.
+The protected-slot limit is
+`min(prefill bank, expert count, 1024) - (decode window + prefetch depth)`.
+With the preset 12 + 3 recent group, valid values are 0–497 for Flash Next,
+0–241 for Qwen3.6 and 0–113 for Inkling 2 Mini. Invalid capacities are rejected
+by the engine; the router also rejects configurations that exceed the prefill
+bank before a worker starts.
 
 | Tested quantization | Expert layers | Extra memory per protected slot across layers |
 |---|---:|---:|
