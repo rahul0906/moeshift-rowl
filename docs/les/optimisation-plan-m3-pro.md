@@ -6,9 +6,10 @@ of unified memory. The implementation status below says which items are in the t
 the throughput numbers are not claims of improvement. The plan states what to change,
 how to measure it, and what the arithmetic predicts before the measurement exists.
 
-Scope follows [AGENTS.md](../../AGENTS.md): single-user inference, no speculative
-decoding, no alternate application modes, tuning expressed in the JSON configuration,
-no new dependencies, small changes that reuse existing components.
+Scope follows [AGENTS.md](../../AGENTS.md): single-user inference, opt-in prompt lookup
+for SSD-streamed Inkling greedy text generation, no alternate application modes,
+tuning expressed in the JSON configuration, no new dependencies, and small changes
+that reuse existing components.
 
 ## Implementation status
 
