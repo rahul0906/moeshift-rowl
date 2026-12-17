@@ -131,7 +131,8 @@ the source tree and Homebrew package):
 ```sh
 python3 tools/moe/experts.py extract \
   --model /path/to/MiniCPM5-15B-A2.5B-Q8_0.gguf \
-  --out-dir /path/to/experts
+  --out-dir /path/to/experts \
+  --fuse-gate-up
 python3 tools/moe/experts.py verify \
   --model /path/to/MiniCPM5-15B-A2.5B-Q8_0.gguf \
   --experts /path/to/experts
@@ -145,8 +146,12 @@ memory; the template uses 4096. Launch a source build with:
 build/bin/moeshift --config /path/to/minicpm5.json
 ```
 
-This manual configuration requires a source build containing MiniCPM5 MoE
-support; current packaged releases may not include it.
+The optional fused gate/up layout lets the runtime issue one expert matmul for
+the two projections per routed layer. Its speed benefit depends on the prompt,
+SSD state, and Metal workload, so compare it with the split layout on the
+target Mac. Omit `--fuse-gate-up` to keep the split layout. This manual
+configuration requires a source build containing MiniCPM5 MoE support; current
+packaged releases may not include it.
 
 ## Images with Qwen4
 
@@ -227,6 +232,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` KV quantization; the Qwen4Exp indexer stores keys only |
 | `args.no-mmap` | `false` for Qwen4 to enable [selective weight mapping](#selective-weight-mapping) on Apple Silicon; `true` to disable mapping. |
 | `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer |
+| `env.LLAMA_MOE_IO_THREADS` | `4` concurrent SSD reads for each layer's expert misses; the MiniCPM5 template uses `8`, which was about 3% faster in a repeated 32-token short-completion test on an M3 Pro. Results vary with prompt and storage state. Values from `1` to `64` are accepted. More threads may improve overlap, while fewer can reduce random-I/O contention; measure on the target Mac and prompt. |
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `6` extra slots for Qwen4 and Inkling, `24` for Flash Next. [Packed Qwen4](../docs/les/protected-decode-cache.md#slot-ownership) also assigns four base slots to the protected tier when enabled. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH` | `1`; enable predictive expert reads |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Reserve `3` prefetch slots and read at most `2` experts. [Qwen4-35B-A3B](../docs/les/protected-decode-cache.md#slot-ownership) ranks eight candidates and skips cache hits. |

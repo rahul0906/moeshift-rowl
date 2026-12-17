@@ -1736,11 +1736,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     const bool split_swiglu = !gate_up_exps && gate_exps && up_exps &&
         !up_exps_b && !gate_exps_b && !up_exps_s && !gate_exps_s && !down_exps_s;
+    const bool fused_swiglu = arch == LLM_ARCH_MINICPM5_MOE && gate_up_exps &&
+        !gate_up_exps_b &&
+        !up_exps_b && !gate_exps_b && !up_exps_s && !gate_exps_s && !down_exps_s;
     const bool split_situ = arch == LLM_ARCH_INKLING2_LOOP && type_op == LLM_FFN_SITU &&
         gate_up_exps && !gate_up_exps_b;
     if (llm_arch_supports_les(arch) && moe_decode_phase && (n_tokens == 1 || late_weights) &&
         moe_slots && !weight_before_ffn && down_exps && !down_exps_b &&
-        (split_swiglu || split_situ) && loras->empty()) {
+        (split_swiglu || fused_swiglu || split_situ) && loras->empty()) {
         // Only this graph may emit signed readiness IDs; ordinary one-token prefill must not.
         static_assert(sizeof(ggml_map_custom1_op_params) <= GGML_MOE_PIPELINE_PARAM*sizeof(int32_t));
         static_assert(sizeof(ggml_map_custom2_op_params) <= GGML_MOE_PIPELINE_PARAM*sizeof(int32_t));
@@ -1759,14 +1762,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 return result;
             };
             ggml_tensor * hidden;
-            if (split_situ) {
+            if (split_situ || fused_swiglu) {
                 auto * both = matmul(gate_up_exps, cur);
                 cb(both, ready == GGML_MOE_PHASE_RESIDENT ? "ffn_moe_ready_gate_up" : "ffn_moe_late_gate_up", il);
                 if (scale_up) {
                     both = ggml_mul(ctx0, both, scale_up);
                 }
                 auto [gate, up] = split_gate_up(both);
-                hidden = situ(gate, up);
+                hidden = split_situ ? situ(gate, up) : ggml_swiglu_split(ctx0, gate, up);
             } else {
                 auto * up = matmul(up_exps, cur);
                 auto * gate = matmul(gate_exps, cur);

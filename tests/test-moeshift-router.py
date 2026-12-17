@@ -102,6 +102,8 @@ class RouterFixture(unittest.TestCase):
             value["args"].update({"alias": name, "model": f"{name}.gguf", "ctx-size": ctx})
             value["env"]["LLAMA_MOE_DECODE_WINDOW"] = ctx // 1024
             value["env"]["LLAMA_MOE_PROTECTED_SLOTS"] = 0
+            if name == "a":
+                value["env"]["LLAMA_MOE_IO_THREADS"] = 2
             if name == "b":
                 for key in ("moe-experts", "moe-prefill-bank", "moe-decode-bank", "prefill-max-tokens"):
                     value["args"].pop(key, None)
@@ -169,6 +171,10 @@ class RouterTest(RouterFixture):
                     "LES_BLOCK_DIAG", "MB_DUMP_INP_EMBD"):
             self.assertNotIn(key, worker["env"])
         self.assertEqual(worker["env"]["LLAMA_MOE_DECODE_WINDOW"], "2")
+
+    def test_moe_io_threads_profile_setting(self):
+        worker = self.infer("a")
+        self.assertEqual(worker["env"]["LLAMA_MOE_IO_THREADS"], "2")
 
     def test_reject_parallel_and_external_host(self):
         for args in (("--parallel", "2"), ("--host", "0.0.0.0")):

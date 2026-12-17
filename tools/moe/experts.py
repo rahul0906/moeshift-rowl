@@ -155,6 +155,71 @@ def collect_entries(model_paths: list[Path], layers: set[int] | None) -> tuple[l
     }
 
 
+def fuse_gate_up_entries(entries: list[dict[str, Any]], metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    """Replace split gate/up expert tensors with a merged gate-up tensor.
+
+    MiniCPM5 stores the two projections separately, while the runtime can issue
+    one `mul_mat_id` for a merged `[gate, up]` tensor. The manifest keeps the
+    source offsets so `verify` can still compare every byte with the GGUF.
+    """
+    if metadata.get("arch") != "minicpm5_moe":
+        raise SystemExit("--fuse-gate-up is currently supported only for minicpm5_moe")
+
+    by_layer: dict[int, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for entry in entries:
+        by_layer[entry["layer"]][entry["tensor_family"]] = entry
+
+    fused: list[dict[str, Any]] = []
+    for layer, families in sorted(by_layer.items()):
+        gate = families.get("ffn_gate_exps")
+        up = families.get("ffn_up_exps")
+        if gate is None or up is None:
+            raise SystemExit(f"layer {layer} needs both ffn_gate_exps and ffn_up_exps for fusion")
+        if gate["quant_type"] != up["quant_type"] or gate["shape"] != up["shape"]:
+            raise SystemExit(f"layer {layer} gate/up tensors have incompatible metadata")
+        down = families.get("ffn_down_exps")
+        if down is None:
+            raise SystemExit(f"layer {layer} is missing ffn_down_exps for fusion")
+
+        fused.append({
+            "layer": layer,
+            "quant_type": gate["quant_type"],
+            "block_size": gate["block_size"],
+            "tensor_family": "ffn_gate_up_exps",
+            "tensor_name": f"blk.{layer}.ffn_gate_up_exps.weight",
+            "original_gguf_tensor_name": f"blk.{layer}.ffn_gate_up_exps.weight",
+            "shape": [gate["shape"][0], gate["shape"][1] * 2, gate["shape"][2]],
+            "exact_byte_length": gate["exact_byte_length"] + up["exact_byte_length"],
+            "bytes_per_expert": gate["bytes_per_expert"] + up["bytes_per_expert"],
+            "expert_count": metadata["expert_count"],
+            "fused_components": [
+                {
+                    "tensor_name": gate["tensor_name"],
+                    "source_shard_index": gate["source_shard_index"],
+                    "source_offset": gate["source_offset"],
+                    "bytes_per_expert": gate["bytes_per_expert"],
+                    "component_offset": 0,
+                },
+                {
+                    "tensor_name": up["tensor_name"],
+                    "source_shard_index": up["source_shard_index"],
+                    "source_offset": up["source_offset"],
+                    "bytes_per_expert": up["bytes_per_expert"],
+                    "component_offset": gate["bytes_per_expert"],
+                },
+            ],
+        })
+        fused.append(down)
+
+    return sorted(
+        fused,
+        key=lambda item: (
+            item["layer"],
+            0 if item["tensor_family"] == "ffn_gate_up_exps" else FAMILY_ORDER[item["tensor_family"]],
+        ),
+    )
+
+
 def copy_range(source: Any, output: Any, offset: int, size: int, label: str) -> None:
     source.seek(offset)
     remaining = size
@@ -176,6 +241,8 @@ def extract(args: argparse.Namespace, *, on_layer=None, verbose=True) -> int:
     entries, metadata = collect_entries(model_paths, parse_layers(args.layers))
     if not entries:
         raise SystemExit("no routed expert tensors found")
+    if getattr(args, "fuse_gate_up", False):
+        entries = fuse_gate_up_entries(entries, metadata)
 
     by_layer: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for entry in entries:
@@ -196,14 +263,26 @@ def extract(args: argparse.Namespace, *, on_layer=None, verbose=True) -> int:
             with atomic_file(out_dir / f"layer_{layer:03d}.bin", "wb") as output:
                 for expert in range(metadata["expert_count"]):
                     for entry in layer_entries:
-                        size = entry["bytes_per_expert"]
-                        copy_range(
-                            sources[entry["source_shard_index"]],
-                            output,
-                            entry["source_offset"] + expert * size,
-                            size,
-                            f"{entry['tensor_name']} expert {expert}",
-                        )
+                        components = entry.get("fused_components")
+                        if components:
+                            for component in components:
+                                size = component["bytes_per_expert"]
+                                copy_range(
+                                    sources[component["source_shard_index"]],
+                                    output,
+                                    component["source_offset"] + expert * size,
+                                    size,
+                                    f"{component['tensor_name']} expert {expert}",
+                                )
+                        else:
+                            size = entry["bytes_per_expert"]
+                            copy_range(
+                                sources[entry["source_shard_index"]],
+                                output,
+                                entry["source_offset"] + expert * size,
+                                size,
+                                f"{entry['tensor_name']} expert {expert}",
+                            )
 
             if on_layer is not None:
                 on_layer(index, len(by_layer))
@@ -237,6 +316,9 @@ def verify(args: argparse.Namespace, *, verbose=True) -> int:
     expected, metadata = collect_entries(model_paths, parse_layers(args.layers))
     expected_by_name = {entry["tensor_name"]: entry for entry in expected}
     entries = manifest.get("entries", [])
+    if any(entry.get("tensor_family") == "ffn_gate_up_exps" for entry in entries):
+        expected = fuse_gate_up_entries(expected, metadata)
+        expected_by_name = {entry["tensor_name"]: entry for entry in expected}
 
     with ExitStack() as stack:
         sources = [stack.enter_context(path.open("rb")) for path in model_paths]
@@ -248,6 +330,8 @@ def verify(args: argparse.Namespace, *, verbose=True) -> int:
             for key in ("shape", "quant_type", "exact_byte_length", "bytes_per_expert"):
                 if entry[key] != source[key]:
                     raise SystemExit(f"metadata mismatch for '{entry['tensor_name']}': {key}")
+            if source.get("fused_components") != entry.get("fused_components"):
+                raise SystemExit(f"metadata mismatch for '{entry['tensor_name']}': fused_components")
             if args.metadata_only:
                 continue
 
@@ -255,16 +339,29 @@ def verify(args: argparse.Namespace, *, verbose=True) -> int:
             if experts is None:
                 experts = stack.enter_context((manifest_path.parent / entry["repacked_file"]).open("rb"))
                 expert_files[entry["repacked_file"]] = experts
-            size = entry["bytes_per_expert"]
+            components = source.get("fused_components")
             for expert in range(metadata["expert_count"]):
-                sources[source["source_shard_index"]].seek(source["source_offset"] + expert * size)
-                experts.seek(entry["repacked_offset"] + expert * entry["expert_stride"])
-                remaining = size
-                while remaining:
-                    count = min(8 << 20, remaining)
-                    if sources[source["source_shard_index"]].read(count) != experts.read(count):
-                        raise SystemExit(f"byte mismatch for '{entry['tensor_name']}' expert {expert}")
-                    remaining -= count
+                if components:
+                    for component in components:
+                        size = component["bytes_per_expert"]
+                        sources[component["source_shard_index"]].seek(component["source_offset"] + expert * size)
+                        experts.seek(entry["repacked_offset"] + expert * entry["expert_stride"] + component["component_offset"])
+                        remaining = size
+                        while remaining:
+                            count = min(8 << 20, remaining)
+                            if sources[component["source_shard_index"]].read(count) != experts.read(count):
+                                raise SystemExit(f"byte mismatch for '{entry['tensor_name']} expert {expert}")
+                            remaining -= count
+                else:
+                    size = entry["bytes_per_expert"]
+                    sources[source["source_shard_index"]].seek(source["source_offset"] + expert * size)
+                    experts.seek(entry["repacked_offset"] + expert * entry["expert_stride"])
+                    remaining = size
+                    while remaining:
+                        count = min(8 << 20, remaining)
+                        if sources[source["source_shard_index"]].read(count) != experts.read(count):
+                            raise SystemExit(f"byte mismatch for '{entry['tensor_name']} expert {expert}")
+                        remaining -= count
 
     if {entry["tensor_name"] for entry in entries} != set(expected_by_name):
         raise SystemExit("manifest tensor set does not match the requested GGUF tensors")
@@ -282,6 +379,11 @@ def main() -> int:
     extract_parser.add_argument("--model", required=True, type=Path)
     extract_parser.add_argument("--out-dir", required=True, type=Path)
     extract_parser.add_argument("--layers")
+    extract_parser.add_argument(
+        "--fuse-gate-up",
+        action="store_true",
+        help="merge MiniCPM5 gate and up expert tensors for one matmul_id dispatch",
+    )
     extract_parser.add_argument("--force", action="store_true")
     extract_parser.set_defaults(func=extract)
 

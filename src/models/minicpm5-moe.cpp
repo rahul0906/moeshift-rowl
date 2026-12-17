@@ -35,8 +35,8 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
     const bool streaming = moe_slot_bank_enabled();
     llama_moe_tensor_loader routed(*this, ml);
-    const auto load_expert = [&](const LLM_TN_IMPL & name, const std::initializer_list<int64_t> & dims) {
-        return streaming ? routed.create(name, dims, 0) : create_tensor(name, dims, 0);
+    const auto load_expert = [&](const LLM_TN_IMPL & name, const std::initializer_list<int64_t> & dims, int flags = 0) {
+        return streaming ? routed.create(name, dims, flags) : create_tensor(name, dims, flags);
     };
     const int64_t n_expert_shared = hparams.n_expert_shared;
 
@@ -75,9 +75,27 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
             layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, 0);
 
             // grouped expert weights
-            layer.ffn_gate_exps = load_expert(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert});
+            // Prefer a fused gate/up sidecar when available. MiniCPM5's Q8_0
+            // experts are otherwise two separate matmul_id operations for
+            // every routed layer. Older expert directories keep working via
+            // the split fallback below.
+            layer.ffn_gate_up_exps = load_expert(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i),
+                    {n_embd, 2 * n_ff_exp, n_expert}, llama_model_loader::TENSOR_NOT_REQUIRED);
+            if (!layer.ffn_gate_up_exps) {
+                layer.ffn_gate_exps = load_expert(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert});
+                layer.ffn_up_exps   = load_expert(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert});
+            } else {
+                // The original GGUF still contains the split tensors. Mark
+                // them skipped so the loader's file-tensor accounting remains
+                // valid without allocating duplicate expert weights.
+                create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i),
+                        {n_embd, n_ff_exp, n_expert},
+                        llama_model_loader::TENSOR_SKIP | llama_model_loader::TENSOR_NOT_REQUIRED);
+                create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "weight", i),
+                        {n_embd, n_ff_exp, n_expert},
+                        llama_model_loader::TENSOR_SKIP | llama_model_loader::TENSOR_NOT_REQUIRED);
+            }
             layer.ffn_down_exps = load_expert(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert});
-            layer.ffn_up_exps   = load_expert(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert});
 
             // shared expert
             if (n_expert_shared > 0) {
@@ -181,6 +199,7 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
             ggml_tensor * up = moe_decode_phase && layer.ffn_up_exps_dec ? layer.ffn_up_exps_dec : layer.ffn_up_exps;
             ggml_tensor * gate = moe_decode_phase && layer.ffn_gate_exps_dec ? layer.ffn_gate_exps_dec : layer.ffn_gate_exps;
             ggml_tensor * down = moe_decode_phase && layer.ffn_down_exps_dec ? layer.ffn_down_exps_dec : layer.ffn_down_exps;
+            ggml_tensor * gate_up = moe_decode_phase && layer.ffn_gate_up_exps_dec ? layer.ffn_gate_up_exps_dec : layer.ffn_gate_up_exps;
             ggml_tensor * moe_out = build_moe_ffn(cur,
                     layer.ffn_gate_inp,
                     up,
@@ -192,7 +211,9 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
                     hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
-                    il);
+                    il,
+                    nullptr,
+                    gate_up);
             cb(moe_out, "ffn_moe_out", il);
 
             // shared expert
