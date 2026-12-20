@@ -14,6 +14,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "mtp-profile.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "../../src/llama-model.h"
@@ -22,6 +23,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdio>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <filesystem>
@@ -51,6 +54,14 @@ static bool spec_probe_on() {
     static const bool on = [] {
         const char * p = std::getenv("LLAMA_SPEC_PROBE");
         return p && *p && *p != '0';
+    }();
+    return on;
+}
+
+static bool mtp_profile_on() {
+    static const bool on = [] {
+        const char * p = std::getenv("LLAMA_MOE_MTP_PROFILE");
+        return p && std::strcmp(p, "1") == 0;
     }();
     return on;
 }
@@ -200,6 +211,24 @@ struct server_slot {
     int32_t n_draft_total = 0;      // Total draft tokens generated
     int32_t n_draft_accepted = 0;   // Draft tokens actually accepted
 
+    // Optional per-request Qwen4 MTP profile. Profiling starts after the first
+    // token sampled from the prompt logits, so prompt evaluation stays outside
+    // the generation-cycle timings.
+    mtp_profile::request_metrics mtp_profile;
+    bool mtp_profile_enabled = false;
+    bool mtp_profile_mtp_enabled = false;
+    bool mtp_profile_generation_started = false;
+    bool mtp_profile_started = false;
+    bool mtp_profile_cycle_active = false;
+    bool mtp_profile_cycle_retry = false;
+    bool mtp_profile_cycle_fallback = false;
+    uint8_t mtp_profile_cycle_rows = 1;
+    int64_t mtp_profile_cycle_start = 0;
+    mtp_profile::phase_times mtp_profile_cycle_phase_us;
+    uint64_t mtp_profile_cycle_expert_io_token = 0;
+    // Owned by the slot so the fixed-size snapshot never sits on the stack.
+    ggml_expert_io_snapshot mtp_profile_cycle_expert_io {};
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
@@ -225,6 +254,22 @@ struct server_slot {
         // clear speculative decoding stats
         n_draft_total = 0;
         n_draft_accepted = 0;
+
+        mtp_profile.reset();
+        mtp_profile_enabled = false;
+        mtp_profile_mtp_enabled = false;
+        mtp_profile_generation_started = false;
+        mtp_profile_started = false;
+        mtp_profile_cycle_active = false;
+        mtp_profile_cycle_retry = false;
+        mtp_profile_cycle_fallback = false;
+        mtp_profile_cycle_rows = 1;
+        mtp_profile_cycle_start = 0;
+        mtp_profile_cycle_phase_us = {};
+        mtp_profile_cycle_expert_io_token = 0;
+        mtp_profile_cycle_expert_io.metrics = {};
+        mtp_profile_cycle_expert_io.layer_count = 0;
+        ggml_expert_io_profile_reset();
 
         task_prev = std::move(task);
         task.reset();
@@ -381,6 +426,12 @@ struct server_slot {
     void release() {
         if (is_processing()) {
             GGML_ASSERT(task);
+
+            if (mtp_profile_enabled && mtp_profile_generation_started) {
+                for (const auto & line : mtp_profile.to_json_lines(task->id, mtp_profile_mtp_enabled)) {
+                    std::fprintf(stderr, "%s\n", line.c_str());
+                }
+            }
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
@@ -641,6 +692,85 @@ struct server_metrics {
         t_tokens_generation       = 0;
     }
 };
+
+static int64_t mtp_profile_clock(const server_slot & slot) {
+    return slot.mtp_profile_cycle_active ? ggml_time_us() : -1;
+}
+
+static void mtp_profile_add_elapsed(server_slot & slot,
+                                    uint64_t mtp_profile::phase_times::* phase,
+                                    int64_t t_start) {
+    if (t_start < 0) {
+        return;
+    }
+    const int64_t elapsed = std::max<int64_t>(0, ggml_time_us() - t_start);
+    auto & total = slot.mtp_profile_cycle_phase_us.*phase;
+    if (UINT64_MAX - total < static_cast<uint64_t>(elapsed)) {
+        total = UINT64_MAX;
+    } else {
+        total += static_cast<uint64_t>(elapsed);
+    }
+}
+
+static void mtp_profile_discard_expert_io(server_slot & slot) {
+    if (slot.mtp_profile_cycle_expert_io_token != 0) {
+        ggml_expert_io_profile_reset();
+        slot.mtp_profile_cycle_expert_io_token = 0;
+    }
+    slot.mtp_profile_cycle_expert_io.metrics = {};
+    slot.mtp_profile_cycle_expert_io.layer_count = 0;
+}
+
+static void mtp_profile_start_cycle(server_slot & slot) {
+    if (!slot.mtp_profile_started) {
+        return;
+    }
+    // A prior decode may have been abandoned before sampling finished.
+    mtp_profile_discard_expert_io(slot);
+    slot.mtp_profile_cycle_active = true;
+    slot.mtp_profile_cycle_start = ggml_time_us();
+    slot.mtp_profile_cycle_phase_us = {};
+    slot.mtp_profile_cycle_rows = 1;
+    slot.mtp_profile_cycle_retry = false;
+    slot.mtp_profile_cycle_fallback = false;
+}
+
+static void mtp_profile_finish_cycle(server_slot & slot, uint8_t accepted, bool retry) {
+    if (!slot.mtp_profile_cycle_active) {
+        return;
+    }
+    if (slot.mtp_profile_cycle_expert_io_token != 0) {
+        // Sampling has already synchronized the target context. Drain any
+        // tagged Metal completions now, with no extra wait in the profile.
+        ggml_expert_io_profile_end_cycle(&slot.mtp_profile_cycle_expert_io);
+        slot.mtp_profile_cycle_expert_io_token = 0;
+    }
+    const int64_t elapsed = std::max<int64_t>(0, ggml_time_us() - slot.mtp_profile_cycle_start);
+    slot.mtp_profile_cycle_phase_us.cycle = static_cast<uint64_t>(elapsed);
+    slot.mtp_profile_cycle_retry = retry;
+    slot.mtp_profile.record_cycle(slot.mtp_profile_cycle_rows, accepted,
+                                  slot.mtp_profile_cycle_phase_us,
+                                  slot.mtp_profile_cycle_retry,
+                                  slot.mtp_profile_cycle_fallback);
+    slot.mtp_profile.record_expert_io(slot.mtp_profile_cycle_rows, accepted,
+                                      slot.mtp_profile_cycle_expert_io);
+    slot.mtp_profile_cycle_expert_io.metrics = {};
+    slot.mtp_profile_cycle_expert_io.layer_count = 0;
+    ggml_expert_io_profile_reset();
+    slot.mtp_profile_cycle_active = false;
+}
+
+static bool mtp_profile_batch_contains(const server_slot & slot, int32_t first, int32_t count) {
+    if (!slot.mtp_profile_cycle_active) {
+        return false;
+    }
+    const int32_t end = first + count;
+    if (slot.spec_i_batch.empty()) {
+        return slot.i_batch >= first && slot.i_batch < end;
+    }
+    return std::any_of(slot.spec_i_batch.begin(), slot.spec_i_batch.end(),
+                       [first, end](int32_t index) { return index >= first && index < end; });
+}
 
 
 //
@@ -1591,6 +1721,13 @@ private:
         }
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+
+        const bool mtp_configured = std::find(params_base.speculative.types.begin(),
+                                              params_base.speculative.types.end(),
+                                              COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+        slot.mtp_profile_enabled = mtp_profile_on() && model_tgt->arch == LLM_ARCH_QWEN4EXP &&
+                                  !slot.qwen4_media && slot.task->need_sampling();
+        slot.mtp_profile_mtp_enabled = slot.mtp_profile_enabled && !slot.qwen4_media && spec && mtp_configured;
 
         slot.state = slot.task->is_child()
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
@@ -2667,6 +2804,7 @@ private:
             }
 
             generating.push_back(&slot);
+            mtp_profile_start_cycle(slot);
 
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
@@ -2687,6 +2825,8 @@ private:
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
+                        const int64_t t_checkpoint = mtp_profile_clock(slot);
+
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
@@ -2695,6 +2835,8 @@ private:
                         if (use_ckpt_dft) {
                             slot.spec_ckpt.update_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
                         }
+
+                        mtp_profile_add_elapsed(slot, &mtp_profile::phase_times::checkpoint, t_checkpoint);
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
@@ -2715,7 +2857,22 @@ private:
 
         // generate the actual drafts (if any)
         {
+            int64_t t_draft = -1;
+            for (const auto * slot : drafting) {
+                if (slot->mtp_profile_mtp_enabled && slot->mtp_profile_cycle_active) {
+                    t_draft = ggml_time_us();
+                    break;
+                }
+            }
             common_speculative_draft(spec.get());
+            if (t_draft >= 0) {
+                const uint64_t elapsed = static_cast<uint64_t>(std::max<int64_t>(0, ggml_time_us() - t_draft));
+                for (auto * slot : drafting) {
+                    if (slot->mtp_profile_mtp_enabled && slot->mtp_profile_cycle_active) {
+                        slot->mtp_profile_cycle_phase_us.draft += elapsed;
+                    }
+                }
+            }
         }
 
         // make checkpoints if needed
@@ -2726,6 +2883,14 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             slot.n_draft_total += draft.size();
+            if (slot.mtp_profile_started) {
+                slot.mtp_profile.add_drafted(draft.size());
+            }
+            if (slot.mtp_profile_mtp_enabled && slot.mtp_profile_cycle_active && draft.empty()) {
+                slot.mtp_profile_cycle_fallback = true;
+            }
+
+            const int64_t t_checkpoint = mtp_profile_clock(slot);
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -2764,12 +2929,17 @@ private:
                     ckpt.update_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
                 }
             }
+
+            mtp_profile_add_elapsed(slot, &mtp_profile::phase_times::checkpoint, t_checkpoint);
         }
 
         // update the batch with the sampled/drafted tokens
         for (auto * slot_ptr : generating) {
             auto & slot = *slot_ptr;
 
+            if (slot.mtp_profile_cycle_active) {
+                slot.mtp_profile_cycle_rows = static_cast<uint8_t>(std::min<size_t>(3, slot.spec_draft.size() + 1));
+            }
             slot.update_batch(batch);
         }
 
@@ -3374,11 +3544,52 @@ private:
                 batch.logits   + i,
             };
 
+            server_slot * expert_profile_slot = nullptr;
+            for (auto & slot : slots) {
+                if (mtp_profile_batch_contains(slot, i, n_tokens)) {
+                    expert_profile_slot = &slot;
+                    break;
+                }
+            }
+            const bool profile_target_decode = expert_profile_slot != nullptr;
+            const int64_t t_target_decode = profile_target_decode ? ggml_time_us() : -1;
+            if (profile_target_decode) {
+                if (expert_profile_slot->mtp_profile_cycle_expert_io_token == 0) {
+                    expert_profile_slot->mtp_profile_cycle_expert_io_token =
+                        ggml_expert_io_profile_begin_cycle();
+                } else if (!ggml_expert_io_profile_resume_cycle(
+                                   expert_profile_slot->mtp_profile_cycle_expert_io_token)) {
+                    // A failed or abandoned prior capture must not leak into
+                    // this target batch or the next request.
+                    ggml_expert_io_profile_reset();
+                    expert_profile_slot->mtp_profile_cycle_expert_io_token =
+                        ggml_expert_io_profile_begin_cycle();
+                }
+            }
             const int ret = llama_decode(ctx_tgt, batch_view);
+            if (profile_target_decode && expert_profile_slot->mtp_profile_cycle_expert_io_token != 0) {
+                // Synchronous target submissions stop here. Tagged async
+                // completions stay attributable until finish_cycle() drains
+                // them after sampling has naturally synchronized the context.
+                ggml_expert_io_profile_close_cycle();
+            }
+            if (t_target_decode >= 0) {
+                const uint64_t elapsed = static_cast<uint64_t>(std::max<int64_t>(0, ggml_time_us() - t_target_decode));
+                for (auto & slot : slots) {
+                    if (mtp_profile_batch_contains(slot, i, n_tokens)) {
+                        slot.mtp_profile_cycle_phase_us.target_decode += elapsed;
+                    }
+                }
+            }
 
             metrics.on_decoded(slots);
 
             if (ret != 0) {
+                for (auto & slot : slots) {
+                    if (mtp_profile_batch_contains(slot, i, n_tokens)) {
+                        mtp_profile_discard_expert_io(slot);
+                    }
+                }
                 {
                     std::string err;
 
@@ -3472,8 +3683,29 @@ private:
             //        }
             //    }
             //}
-            if (!slots.front().qwen4_media && !common_speculative_process(spec.get(), batch_view)) {
+            bool profile_mtp_process = false;
+            for (const auto & slot : slots) {
+                profile_mtp_process |= slot.mtp_profile_mtp_enabled && mtp_profile_batch_contains(slot, i, n_tokens);
+            }
+            const int64_t t_mtp_process = profile_mtp_process ? ggml_time_us() : -1;
+            const bool speculative_processed = slots.front().qwen4_media || common_speculative_process(spec.get(), batch_view);
+            if (t_mtp_process >= 0) {
+                const uint64_t elapsed = static_cast<uint64_t>(std::max<int64_t>(0, ggml_time_us() - t_mtp_process));
+                for (auto & slot : slots) {
+                    if (slot.mtp_profile_mtp_enabled && mtp_profile_batch_contains(slot, i, n_tokens)) {
+                        slot.mtp_profile_cycle_phase_us.mtp_process += elapsed;
+                    }
+                }
+            }
+            if (!speculative_processed) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
+
+                for (auto & slot : slots) {
+                    if (mtp_profile_batch_contains(slot, i, n_tokens)) {
+                        mtp_profile_discard_expert_io(slot);
+                        slot.mtp_profile_cycle_active = false;
+                    }
+                }
 
                 // TODO: handle error
                 break;
@@ -3540,6 +3772,7 @@ private:
 
                     // prompt evaluated for next-token prediction
                     slot.state = SLOT_STATE_GENERATING;
+                    slot.mtp_profile_generation_started = slot.mtp_profile_enabled;
 
                     if (slot.can_speculate()) {
                         common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
@@ -3554,11 +3787,13 @@ private:
 
                 const int tok_idx = slot.i_batch - i;
 
+                const int64_t t_sampling = mtp_profile_clock(slot);
                 llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
 
                 slot.i_batch = -1;
 
                 common_sampler_accept(slot.smpl.get(), id, true);
+                mtp_profile_add_elapsed(slot, &mtp_profile::phase_times::sampling, t_sampling);
 
                 // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
                 const int64_t t_current = ggml_time_us();
@@ -3569,6 +3804,7 @@ private:
                     slot.t_start_generation = t_current;
                     slot.t_prompt_processing = (slot.t_start_generation - slot.t_start_process_prompt) / 1e3;
                     metrics.on_prompt_eval(slot);
+                    slot.mtp_profile_started = slot.mtp_profile_generation_started;
                 }
 
                 slot.t_token_generation = std::max<int64_t>(1, t_current - slot.t_start_generation) / 1e3;
@@ -3587,12 +3823,14 @@ private:
                     slot.print_timings();
                     send_final_response(slot);
                     metrics.on_prediction(slot);
+                    mtp_profile_finish_cycle(slot, 0, false);
                     slot.release();
 
                     continue;
                 }
 
                 slot.print_timings_tg();
+                mtp_profile_finish_cycle(slot, 0, false);
             }
 
             // speculative decoding - main model sample and accept
@@ -3603,25 +3841,32 @@ private:
 
                 // save the original draft size
                 const size_t n_draft = slot.spec_draft.size();
+                uint8_t accepted_drafts = 0;
+                bool rejected_tail = false;
+                int64_t t_state_commit = -1;
 
                 GGML_ASSERT(n_draft > 0);
 
                 // verify and try to accept the draft
                 {
                     // save the sampler sampler state in case we need to restore it
+                    const int64_t t_sampling = mtp_profile_clock(slot);
                     common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
                     GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                     auto accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                    mtp_profile_add_elapsed(slot, &mtp_profile::phase_times::sampling, t_sampling);
                     slot.spec_i_batch.clear();
 
                     GGML_ASSERT(accepted.size() >= 1);
+                    accepted_drafts = static_cast<uint8_t>(std::min<size_t>(2, accepted.size() - 1));
 
                     if (spec_probe_on()) {
                         fprintf(stderr, "[spec] draft=%zu acc=%zu\n", n_draft, accepted.size() - 1);
                     }
 
                     const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+                    rejected_tail = n_rollback > 0;
 
                     const bool use_ckpt_tgt =
                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
@@ -3641,6 +3886,7 @@ private:
 
                             SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
+                            const int64_t t_rollback = mtp_profile_clock(slot);
                             {
                                 ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
 
@@ -3655,6 +3901,8 @@ private:
 
                             slot.prompt.tokens.keep_first(ckpt.n_tokens);
                             slot.smpl = std::move(smpl_save);
+                            mtp_profile_add_elapsed(slot, &mtp_profile::phase_times::rollback, t_rollback);
+                            mtp_profile_finish_cycle(slot, accepted_drafts, true);
 
                             continue;
                         }
@@ -3664,6 +3912,7 @@ private:
                         SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                     }
 
+                    t_state_commit = mtp_profile_clock(slot);
                     common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
 
                     slot.spec_draft = std::move(accepted);
@@ -3677,6 +3926,9 @@ private:
 
                 // update how many tokens out of those tested were accepted
                 slot.n_draft_accepted += ids.size() - 1;
+                if (slot.mtp_profile_started) {
+                    slot.mtp_profile.add_accepted(ids.size() - 1);
+                }
 
                 // add accepted tokens to the prompt
                 slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
@@ -3685,10 +3937,22 @@ private:
                 slot.sampled = ids.back(); // last accepted token
                 SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
+                if (rejected_tail) {
+                    mtp_profile_add_elapsed(slot, &mtp_profile::phase_times::state_commit, t_state_commit);
+                    t_state_commit = -1;
+                }
+                const int64_t t_rollback = rejected_tail ? mtp_profile_clock(slot) : -1;
                 common_context_seq_rm(slot.ctx_tgt, slot.id, slot.prompt.tokens.pos_next(), -1);
                 if (slot.ctx_dft) {
                     common_context_seq_rm(slot.ctx_dft, slot.id, slot.prompt.tokens.pos_next(), -1);
                 }
+                if (rejected_tail) {
+                    mtp_profile_add_elapsed(slot, &mtp_profile::phase_times::rollback, t_rollback);
+                } else {
+                    mtp_profile_add_elapsed(slot, &mtp_profile::phase_times::state_commit, t_state_commit);
+                }
+
+                const uint8_t committed_accepted = static_cast<uint8_t>(std::min<size_t>(2, ids.size() - 1));
 
                 for (size_t i = 0; i < ids.size(); ++i) {
                     completion_token_output result;
@@ -3705,6 +3969,7 @@ private:
                         slot.print_timings();
                         send_final_response(slot);
                         metrics.on_prediction(slot);
+                        mtp_profile_finish_cycle(slot, committed_accepted, false);
                         slot.release();
 
                         break;
@@ -3712,6 +3977,7 @@ private:
                 }
 
                 slot.print_timings_tg();
+                mtp_profile_finish_cycle(slot, committed_accepted, false);
 
                 SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) ids.size() - 1, (int) n_draft, slot.prompt.n_tokens());
             }

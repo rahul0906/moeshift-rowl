@@ -1,5 +1,6 @@
 #include "../ggml/src/ggml-impl.h"
 #include "llama-moe-slot.h"
+#include "ggml-expert-profile.h"
 #include "../ggml/src/ggml-metal/ggml-metal-impl.h"
 #include "llama-moe-protected-cache.h"
 
@@ -10,6 +11,7 @@
 #include "llama-moe-experts.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdarg>
 #include <cerrno>
@@ -23,6 +25,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -82,6 +85,29 @@ constexpr int32_t kSlotPending = -2;
 // Kept as a named constant (rather than deleting the loop) so the cap stays explicit.
 constexpr int kMoeSsdIoChunk = 256;
 constexpr int kMoeSsdMaxIov = 32;
+constexpr size_t kQwen4PrefetchProfileCandidates = 8;
+constexpr int kQwen4StageSlotsMax = 2;
+
+static int qwen4_stage_slots() {
+    static const int slots = []() {
+        const char * value = std::getenv("LLAMA_MOE_QWEN4_STAGE_SLOTS");
+        if (value && std::strcmp(value, "1") == 0) return 1;
+        if (value && std::strcmp(value, "2") == 0) return 2;
+        return 0;
+    }();
+    return slots;
+}
+
+static int expert_read_mode() {
+    static const int mode = []() {
+        const char * dummy = std::getenv("LLAMA_MOE_DUMMY_READ");
+        if (dummy && *dummy && *dummy != '0') return 1;
+        const char * skip = std::getenv("LLAMA_MOE_SKIP_READ");
+        if (skip && *skip && *skip != '0') return 2;
+        return 0;
+    }();
+    return mode;
+}
 
 static int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -146,6 +172,7 @@ struct lookahead_expert_prefetch {
     };
 
     bool enabled = false;
+    bool profile_qwen4 = false;
     int32_t depth = 8;
     /// 真正**读盘**的专家数；0 = 只算预测、不读盘（把预测用来指导淘汰）。
     /// 由 LLAMA_MOE_PREFETCH_READ 控制，默认 = depth（旧行为）。
@@ -166,14 +193,16 @@ struct lookahead_expert_prefetch {
     bool job_running = false;
     int32_t job_layer = -1;
     int32_t job_bank = -1;
+    uint64_t job_profile_epoch = 0;
     int32_t job_n = 0;
     int32_t job_expert[kMaxDepth] = {};
+    int64_t arm_start_ns = 0; // host window available for the next layer's predicted reads
     int32_t arm_layer = -1;
     int32_t arm_bank = -1;
     int32_t arm_n = 0;
     int32_t arm_expert[kMaxDepth] = {};
 
-    std::function<void(int, int, int)> read_fn;
+    std::function<void(int, int, int, uint64_t)> read_fn;
     // 窗口模式下 slot 由窗口 LRU 决定，不由乒乓区算出来 —— 此时传给 read_fn 的
     // slot 用 -1 作哨兵（表示「你按窗口自己挑」）。见 impl 的那个 lambda。
     bool dispatch_reads = false;
@@ -196,10 +225,13 @@ struct lookahead_expert_prefetch {
     std::atomic<uint64_t> n_pred_bytes{0};    // worker 实际读进去的字节
     bool ready = false;
 
-    void init(int32_t slots, int32_t experts, int32_t last_moe, std::function<void(int, int, int)> fn) {
+    void init(int32_t slots, int32_t experts, int32_t last_moe,
+              bool capture_qwen4_profile,
+              std::function<void(int, int, int, uint64_t)> fn) {
         n_slots = slots;
         n_expert = experts;
         last_moe_layer = last_moe;
+        profile_qwen4 = capture_qwen4_profile;
         read_fn = std::move(fn);
         ready = true;
 
@@ -259,6 +291,7 @@ struct lookahead_expert_prefetch {
             job_pending = false;
             arm_layer = -1;
             arm_n = 0;
+            arm_start_ns = 0;
             if (want > 0) {
                 depth = want;
                 enabled = true;
@@ -299,6 +332,7 @@ struct lookahead_expert_prefetch {
         cv_done.wait(lk, [this]() { return !job_running && !job_pending; });
         arm_layer = -1;
         arm_n = 0;
+        arm_start_ns = 0;
     }
 
     void report() const {
@@ -318,13 +352,23 @@ struct lookahead_expert_prefetch {
         std::lock_guard<std::mutex> lk(mtx);
         arm_layer = -1;
         arm_n = 0;
+        arm_start_ns = 0;
     }
 
-    void take(int32_t layer, std::vector<hit> & out) {
+    void take(int32_t layer, std::vector<hit> & out, int64_t * overlap_window_ns = nullptr) {
+        if (overlap_window_ns) *overlap_window_ns = 0;
         if (!enabled) {
             return;
         }
         std::unique_lock<std::mutex> lk(mtx);
+        if (arm_start_ns > 0 && job_layer <= layer) {
+            if (overlap_window_ns && job_profile_epoch != 0 &&
+                    job_profile_epoch == ggml_expert_io_profile_current_cycle() &&
+                    (job_layer == layer || arm_layer == layer)) {
+                *overlap_window_ns = std::max<int64_t>(0, now_ns() - arm_start_ns);
+            }
+            arm_start_ns = 0;
+        }
 
         if (window_mode) {
             // 窗口模式：worker 与缓存**共用同一片 slot**，但**不需要等它**。
@@ -391,6 +435,7 @@ struct lookahead_expert_prefetch {
         }
         job_layer = layer_next;
         job_bank = layer_next & 1;
+        job_profile_epoch = profile_qwen4 ? ggml_expert_io_profile_current_cycle() : 0;
         job_n = 0;
         std::vector<uint8_t> seen((size_t) n_expert, 0);
         for (int32_t e : pred) {
@@ -410,6 +455,7 @@ struct lookahead_expert_prefetch {
             job_expert[k] = -1;
         }
         job_pending = true;
+        arm_start_ns = now_ns();
         n_armed.fetch_add(1, std::memory_order_relaxed);
         cv_go.notify_one();
     }
@@ -419,6 +465,7 @@ struct lookahead_expert_prefetch {
             int32_t layer = -1;
             int32_t bank = -1;
             int32_t n = 0;
+            uint64_t profile_epoch = 0;
             int32_t ex[kMaxDepth];
             {
                 std::unique_lock<std::mutex> lk(mtx);
@@ -431,6 +478,7 @@ struct lookahead_expert_prefetch {
                 layer = job_layer;
                 bank = job_bank;
                 n = job_n;
+                profile_epoch = job_profile_epoch;
                 memcpy(ex, job_expert, sizeof(ex));
             }
             const int32_t base = bank_base(bank);
@@ -449,7 +497,7 @@ struct lookahead_expert_prefetch {
                         // 窗口模式传 -1：让 impl 按目标层的窗口 LRU 挑 slot。
                         // 预读写进**目标层自己的窗口**，而不是尾部乒乓区 ——
                         // 这样预读成果直接变成那层的缓存命中，不需要再搬一次。
-                        read_fn(layer, ex[k], window_mode ? -1 : (base + k));
+                        read_fn(layer, ex[k], window_mode ? -1 : (base + k), profile_epoch);
                         n_pred_read.fetch_add(1, std::memory_order_relaxed);
                         n_pred_published.fetch_add(1, std::memory_order_relaxed);
                     } catch (...) {
@@ -508,6 +556,17 @@ struct llama_moe_slot_runtime::impl {
     };
 
     struct layer_state {
+        enum class staging_status : uint8_t { empty, reading, ready, copying };
+        struct staging_slot {
+            std::vector<uint8_t> payload;
+            int32_t expert = -1;
+            uint64_t demand_serial = 0;
+            uint64_t generation = 0;
+            uint64_t profile_epoch = 0; // metrics only; never used for ownership
+            staging_status status = staging_status::empty;
+            bool retired = false;
+        };
+
         bool enabled = false;
         std::vector<int32_t> published;
         uint8_t * prompt_pack = nullptr;
@@ -576,6 +635,24 @@ struct llama_moe_slot_runtime::impl {
         std::vector<int32_t> slot_to_expert;
         std::vector<int32_t> expert_to_slot;
         std::vector<uint64_t> slot_age;
+        // Set only while the opt-in Qwen4 profile is active. Marks a slot
+        // filled by lookahead until a routed expert consumes or evicts it.
+        std::vector<uint64_t> profiled_prefetch;
+        // One bounded lookahead observation per target layer and profile cycle.
+        // The packed Qwen4 router ranks at most eight candidates.
+        uint64_t profile_prediction_epoch = 0;
+        uint8_t profile_prediction_count = 0;
+        uint8_t profile_prediction_uncached_mask = 0;
+        std::array<int32_t, kQwen4PrefetchProfileCandidates> profile_prediction_candidates{};
+        std::atomic<uint32_t> profile_prefetch_pending{0};
+        std::atomic<uint64_t> profile_prefetch_pending_epoch{0};
+        int64_t profile_prefetch_arm_ns = 0; // guarded by this layer's mutex
+        uint64_t profile_prefetch_arm_epoch = 0;
+        uint64_t staging_demand_serial = 0; // guarded by mutex; identifies the next demand batch
+        std::array<staging_slot, kQwen4StageSlotsMax> staging;
+        std::mutex staging_mutex;
+        std::condition_variable staging_ready;
+        uint64_t staging_profile_bytes_epoch = 0; // guarded by staging_mutex
         uint64_t age = 0;
         les_protected_cache protected_cache;
         std::mutex mutex;
@@ -679,37 +756,335 @@ struct llama_moe_slot_runtime::impl {
         layer_state & state;
         int32_t expert;
         int32_t slot;
+        uint64_t profile_epoch;
         static void read(void * ptr) {
             std::unique_ptr<next_read> job(static_cast<next_read *>(ptr));
             auto & st = job->state;
             try {
-                job->runtime->read_expert_directv(st, job->expert, job->slot, true);
-                std::lock_guard<std::mutex> lock(st.mutex);
-                job->runtime->publish_slot_in_window(st, job->expert, job->slot);
+                job->runtime->read_expert_directv(st, job->expert, job->slot, true, true,
+                                                   job->profile_epoch, true);
+                {
+                    std::lock_guard<std::mutex> lock(st.mutex);
+                    job->runtime->publish_slot_in_window(st, job->expert, job->slot,
+                                                          job->profile_epoch, true);
+                }
+                job->runtime->profile_prefetch_end(st, job->profile_epoch);
             } catch (const std::exception & e) {
+                job->runtime->profile_prefetch_end(st, job->profile_epoch);
                 GGML_ABORT("packed expert read failed: %s", e.what());
             }
         }
     };
-    void queue_predictions(int layer, const std::vector<int32_t> & pred) {
+
+    bool recent_slots_all_pinned(const layer_state & state) const {
+        const auto & cache = state.protected_cache;
+        if (!cache.enabled() || cache.group.empty() ||
+                cache.group.size() > state.slot_to_expert.size() ||
+                state.decode_pins.size() != (size_t) n_expert) {
+            return false;
+        }
+        bool found_recent = false;
+        for (size_t slot = 0; slot < cache.group.size(); ++slot) {
+            if (cache.group[slot] != 1) continue;
+            const int32_t expert = state.slot_to_expert[slot];
+            if (expert < 0 || expert >= n_expert || !state.decode_pins[(size_t) expert]) {
+                return false;
+            }
+            found_recent = true;
+        }
+        return found_recent;
+    }
+
+    static void reset_staging_slot(layer_state::staging_slot & slot) {
+        slot.expert = -1;
+        slot.demand_serial = 0;
+        slot.profile_epoch = 0;
+        slot.retired = false;
+        slot.status = layer_state::staging_status::empty;
+    }
+
+    void finish_staging_read(layer_state & state, int index, uint64_t generation) {
+        {
+            std::lock_guard<std::mutex> lock(state.staging_mutex);
+            auto & slot = state.staging[(size_t) index];
+            if (slot.generation == generation && slot.status == layer_state::staging_status::reading) {
+                if (slot.retired) reset_staging_slot(slot);
+                else slot.status = layer_state::staging_status::ready;
+            }
+        }
+        state.staging_ready.notify_all();
+    }
+
+    void profile_staging_capacity(layer_state & state, int layer, uint64_t epoch) {
+        if (epoch == 0 || qwen4_stage_slot_count <= 0 || state.dec_pack_stride == 0) return;
+        ggml_expert_io_metrics delta{};
+        {
+            std::lock_guard<std::mutex> lock(state.staging_mutex);
+            if (state.staging_profile_bytes_epoch == epoch) return;
+            state.staging_profile_bytes_epoch = epoch;
+            delta.staging_bytes = (uint64_t) qwen4_stage_slot_count * state.dec_pack_stride;
+        }
+        profile_record_async(epoch, layer, delta);
+    }
+
+    void retire_staging(layer_state & state, int layer) {
+        std::array<uint64_t, kQwen4StageSlotsMax> wasted_epochs{};
+        size_t n_wasted = 0;
+        {
+            std::lock_guard<std::mutex> lock(state.staging_mutex);
+            for (auto & slot : state.staging) {
+                if (slot.status == layer_state::staging_status::empty || slot.retired) continue;
+                wasted_epochs[n_wasted++] = slot.profile_epoch;
+                if (slot.status == layer_state::staging_status::reading ||
+                        slot.status == layer_state::staging_status::copying) {
+                    slot.retired = true;
+                } else {
+                    reset_staging_slot(slot);
+                }
+            }
+        }
+        for (size_t i = 0; i < n_wasted; ++i) {
+            ggml_expert_io_metrics delta{};
+            delta.staging_wasted = 1;
+            delta.prefetch_wasted = 1;
+            profile_record_async(wasted_epochs[i], layer, delta);
+        }
+    }
+
+    int64_t service_staging(layer_state & state, int layer,
+                            const std::vector<pending_install> & pending,
+                            std::vector<pending_install> & disk_pending,
+                            uint64_t profile_epoch) {
+        disk_pending.clear();
+        disk_pending.reserve(pending.size());
+        uint64_t staging_misses = 0;
+        int64_t total_wait_ns = 0;
+        int64_t total_copy_ns = 0;
+        std::array<uint64_t, kQwen4StageSlotsMax> wasted_epochs{};
+        size_t n_wasted = 0;
+        {
+            std::unique_lock<std::mutex> lock(state.staging_mutex);
+            for (const auto & item : pending) {
+                int found = -1;
+                for (int i = 0; i < qwen4_stage_slot_count; ++i) {
+                    const auto & slot = state.staging[(size_t) i];
+                    if (slot.status != layer_state::staging_status::empty && !slot.retired &&
+                            slot.expert == item.expert && slot.demand_serial == state.staging_demand_serial) {
+                        found = i;
+                        break;
+                    }
+                }
+                if (found < 0) {
+                    disk_pending.push_back(item);
+                    ++staging_misses;
+                    continue;
+                }
+
+                auto & slot = state.staging[(size_t) found];
+                const uint64_t generation = slot.generation;
+                const uint64_t submitted_epoch = slot.profile_epoch;
+                int64_t wait_ns = 0;
+                if (slot.status == layer_state::staging_status::reading) {
+                    const int64_t wait_start = now_ns();
+                    state.staging_ready.wait(lock, [&]() {
+                        return slot.generation != generation ||
+                            slot.status != layer_state::staging_status::reading;
+                    });
+                    wait_ns = std::max<int64_t>(0, now_ns() - wait_start);
+                    total_wait_ns += wait_ns;
+                }
+                if (slot.generation != generation || slot.retired ||
+                        slot.status != layer_state::staging_status::ready) {
+                    disk_pending.push_back(item);
+                    ++staging_misses;
+                    continue;
+                }
+
+                slot.status = layer_state::staging_status::copying;
+                const uint8_t * source = slot.payload.data();
+                uint8_t * destination = state.decode_pack + (size_t) item.slot * state.dec_pack_stride;
+                const size_t bytes = state.dec_pack_stride;
+                lock.unlock();
+                const int64_t copy_start = now_ns();
+                std::memcpy(destination, source, bytes);
+                const int64_t copy_ns = std::max<int64_t>(0, now_ns() - copy_start);
+                total_copy_ns += copy_ns;
+                lock.lock();
+                auto & copied = state.staging[(size_t) found];
+                if (copied.generation == generation && copied.status == layer_state::staging_status::copying) {
+                    reset_staging_slot(copied);
+                }
+                state.staging_ready.notify_all();
+
+                ggml_expert_io_metrics delta{};
+                delta.staging_hits = 1;
+                delta.staging_wait_us = (uint64_t) wait_ns / 1000;
+                delta.staging_copy_us = (uint64_t) copy_ns / 1000;
+                delta.prefetch_used = 1;
+                profile_record_async(submitted_epoch, layer, delta);
+            }
+
+            for (auto & slot : state.staging) {
+                if (slot.status == layer_state::staging_status::empty || slot.retired ||
+                        slot.demand_serial > state.staging_demand_serial) continue;
+                wasted_epochs[n_wasted++] = slot.profile_epoch;
+                if (slot.status == layer_state::staging_status::reading ||
+                        slot.status == layer_state::staging_status::copying) {
+                    slot.retired = true;
+                } else {
+                    reset_staging_slot(slot);
+                }
+            }
+        }
+        if (profile_epoch != 0 && staging_misses > 0) {
+            ggml_expert_io_metrics delta{};
+            delta.staging_misses = staging_misses;
+            profile_record_async(profile_epoch, layer, delta);
+        }
+        for (size_t i = 0; i < n_wasted; ++i) {
+            ggml_expert_io_metrics delta{};
+            delta.staging_wasted = 1;
+            delta.prefetch_wasted = 1;
+            profile_record_async(wasted_epochs[i], layer, delta);
+        }
+        return total_wait_ns + total_copy_ns;
+    }
+
+    struct stage_read {
+        impl * runtime;
+        layer_state & state;
+        int slot;
+        int32_t expert;
+        uint64_t generation;
+        uint64_t profile_epoch;
+
+        static void read(void * ptr) {
+            std::unique_ptr<stage_read> job(static_cast<stage_read *>(ptr));
+            try {
+                auto & stage = job->state.staging[(size_t) job->slot];
+                job->runtime->read_expert_directv(job->state, job->expert, -1, true, true,
+                    job->profile_epoch, true, nullptr, stage.payload.data());
+                job->runtime->finish_staging_read(job->state, job->slot, job->generation);
+            } catch (const std::exception & e) {
+                job->runtime->finish_staging_read(job->state, job->slot, job->generation);
+                GGML_ABORT("packed staged expert read failed: %s", e.what());
+            }
+        }
+    };
+
+    void queue_predictions(int layer, const std::vector<int32_t> & pred, int max_reads,
+                           bool verification_prefetch) {
         if (!readers) readers = dispatch_group_create();
         auto & target = layers[layer];
+        const uint64_t profile_epoch = model.arch == LLM_ARCH_QWEN4EXP
+            ? ggml_expert_io_profile_current_cycle() : 0;
+        profile_prefetch_begin(target, profile_epoch);
         std::lock_guard<std::mutex> lock(target.mutex);
         auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        const int read_cap = std::min(std::min(lookahead.read_n, prefetch_slots), max_reads);
+        const bool profile_batch = profile_epoch != 0 && target.decode_pack &&
+            target.profile_prediction_epoch == profile_epoch;
+        const bool staging_batch = verification_prefetch && supports_verification &&
+            qwen4_stage_slot_count > 0 && model.arch == LLM_ARCH_QWEN4EXP &&
+            target.decode_pack && target.dec_pack_ok && expert_read_mode() == 0;
+        if (staging_batch) profile_staging_capacity(target, layer, profile_epoch);
+        ggml_expert_io_metrics profile_delta{};
+        ggml_expert_io_metrics staging_delta{};
+        if (profile_batch) {
+            profile_delta.prefetch_opportunities = 1;
+            profile_delta.prefetch_candidates = target.profile_prediction_count;
+            profile_delta.prefetch_uncached = std::min<uint64_t>(pred.size(), profile_delta.prefetch_candidates);
+            profile_delta.prefetch_cached = profile_delta.prefetch_candidates - profile_delta.prefetch_uncached;
+        }
+        bool pinned_out_checked = false;
+        bool pinned_out = false;
         int submitted = 0;
-        for (auto e : pred) {
-            if (submitted >= std::min(lookahead.read_n, prefetch_slots)) break;
+        for (size_t pos = 0; pos < pred.size(); ++pos) {
+            const int32_t e = pred[pos];
+            if (submitted >= read_cap) {
+                if (profile_batch) profile_delta.prefetch_budget_skipped += pred.size() - pos;
+                break;
+            }
             if (target.protected_cache.enabled() && target.protected_cache.steps > 16 &&
-                target.protected_cache.frequency[e] < 0.35f && submitted) continue;
-            const int slot = claim_slot_in_window(target, e, false);
-            if (slot < 0) continue;
-            auto * job = new next_read{this, target, e, slot};
+                target.protected_cache.frequency[e] < 0.35f && submitted) {
+                if (profile_batch) profile_delta.prefetch_policy_rejected++;
+                continue;
+            }
+            if (staging_batch) {
+                int stage_index = -1;
+                uint64_t generation = 0;
+                {
+                    std::lock_guard<std::mutex> stage_lock(target.staging_mutex);
+                    for (int i = 0; i < qwen4_stage_slot_count; ++i) {
+                        auto & stage = target.staging[(size_t) i];
+                        if (stage.status != layer_state::staging_status::empty) continue;
+                        stage_index = i;
+                        generation = ++stage.generation;
+                        stage.expert = e;
+                        stage.demand_serial = target.staging_demand_serial + 1;
+                        stage.profile_epoch = profile_epoch;
+                        stage.retired = false;
+                        stage.status = layer_state::staging_status::reading;
+                        break;
+                    }
+                }
+                if (stage_index < 0) {
+                    if (profile_batch) profile_delta.prefetch_no_slot++;
+                    continue;
+                }
+                if (profile_epoch != 0 && target.profile_prefetch_arm_epoch != profile_epoch) {
+                    target.profile_prefetch_arm_ns = now_ns();
+                    target.profile_prefetch_arm_epoch = profile_epoch;
+                }
+                auto * job = new (std::nothrow) stage_read{
+                    this, target, stage_index, e, generation, profile_epoch
+                };
+                if (!job) {
+                    std::lock_guard<std::mutex> stage_lock(target.staging_mutex);
+                    auto & stage = target.staging[(size_t) stage_index];
+                    if (stage.generation == generation) reset_staging_slot(stage);
+                    target.staging_ready.notify_all();
+                    if (profile_batch) profile_delta.prefetch_no_slot++;
+                    continue;
+                }
+                dispatch_group_async_f(readers, queue, job, stage_read::read);
+                ++submitted;
+                if (profile_batch) profile_delta.prefetch_submitted++;
+                if (profile_epoch != 0) staging_delta.staging_submitted++;
+                continue;
+            }
+            const int slot = claim_slot_in_window(target, e, false, profile_epoch, true);
+            if (slot < 0) {
+                if (profile_batch) {
+                    profile_delta.prefetch_no_slot++;
+                    if (!pinned_out_checked) {
+                        pinned_out_checked = true;
+                        pinned_out = recent_slots_all_pinned(target);
+                    }
+                    if (pinned_out) profile_delta.prefetch_pinned_out++;
+                }
+                continue;
+            }
+            if (profile_epoch != 0 && target.profile_prefetch_arm_epoch != profile_epoch) {
+                target.profile_prefetch_arm_ns = now_ns();
+                target.profile_prefetch_arm_epoch = profile_epoch;
+            }
+            profile_prefetch_begin(target, profile_epoch);
+            auto * job = new next_read{this, target, e, slot, profile_epoch};
             dispatch_group_async_f(readers, queue, job, next_read::read);
             ++submitted;
+            if (profile_batch) profile_delta.prefetch_submitted++;
         }
         // No subsequent eviction before this layer receives its actual IDs.
         // Entries still being loaded can only be used by the late phase.
         std::copy(target.expert_to_slot.begin(), target.expert_to_slot.end(), target.published.begin());
+        if (profile_batch) {
+            profile_record_async(profile_epoch, layer, profile_delta);
+        }
+        if (profile_epoch != 0 && staging_delta.staging_submitted > 0) {
+            profile_record_async(profile_epoch, layer, staging_delta);
+        }
+        profile_prefetch_end(target, profile_epoch);
     }
 
     // The last reader publishes the whole layer to Metal. Keep the existing
@@ -720,23 +1095,47 @@ struct llama_moe_slot_runtime::impl {
         std::vector<pending_install> pending;
         void * ticket;
         uint64_t epoch;
+        uint64_t profile_epoch;
         int next_layer;
         std::vector<int32_t> next;
         std::atomic<int> remaining;
         std::atomic<size_t> cursor{0};
+        std::atomic<size_t> profile_worker_cursor{0};
+        std::vector<ggml_expert_io_metrics> profile_reads;
         int64_t start = now_ns();
 
         static void read(void * ptr) {
             auto & batch = *static_cast<demand_batch *>(ptr);
             auto & runtime = *batch.runtime;
             try {
+                ggml_expert_io_metrics * profile_io = nullptr;
+                if (!batch.profile_reads.empty()) {
+                    const size_t profile_worker = batch.profile_worker_cursor.fetch_add(1, std::memory_order_relaxed);
+                    if (profile_worker < batch.profile_reads.size()) {
+                        profile_io = &batch.profile_reads[profile_worker];
+                    }
+                }
                 for (;;) {
                     const size_t i = batch.cursor.fetch_add(1, std::memory_order_relaxed);
                     if (i >= batch.pending.size()) break;
-                    runtime.read_experts_directv(batch.state, &batch.pending[i], 1, true);
+                    runtime.read_experts_directv(batch.state, &batch.pending[i], 1, true, false,
+                                                 batch.profile_epoch, true, profile_io);
                 }
                 if (batch.remaining.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-                runtime.install_ns.fetch_add(now_ns() - batch.start, std::memory_order_relaxed);
+                const int64_t install_ns = now_ns() - batch.start;
+                runtime.install_ns.fetch_add(install_ns, std::memory_order_relaxed);
+                ggml_expert_io_metrics profile{};
+                for (const auto & read : batch.profile_reads) {
+                    profile.read_calls += read.read_calls;
+                    profile.read_bytes += read.read_bytes;
+                    profile.read_us += read.read_us;
+                    profile.resident_cache_bytes += read.resident_cache_bytes;
+                    profile.prefetch_reads += read.prefetch_reads;
+                    profile.prefetch_bytes += read.prefetch_bytes;
+                }
+                profile.install_wall_us = (uint64_t) std::max<int64_t>(0, install_ns) / 1000;
+                runtime.profile_record_async(batch.profile_epoch,
+                    int(&batch.state - runtime.layers.data()), profile);
                 les_io_signal(batch.ticket, batch.epoch);
                 if (!batch.next.empty()) runtime.lookahead.arm(batch.next_layer, batch.next);
                 delete &batch;
@@ -807,7 +1206,9 @@ install_timing start_demand(
         if (state.decode_pack) queued.n_th = std::max(1, queued.n);
         if (!readers) readers = dispatch_group_create();
         auto * batch = new demand_batch{this, state, pending, demand_ticket, epoch,
+                                        ggml_expert_io_profile_current_cycle(),
                                         demand_next_layer, state.decode_pack ? std::vector<int32_t>{} : std::move(demand_next), {queued.n_th}};
+        if (batch->profile_epoch != 0) batch->profile_reads.resize((size_t) queued.n_th);
         auto queue = dispatch_get_global_queue(state.decode_pack ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
         for (int i = 0; i < queued.n_th; ++i) {
             dispatch_group_async_f(readers, queue, batch, demand_batch::read);
@@ -947,11 +1348,13 @@ install_timing start_demand(
 
         lookahead.dispatch_reads = model.arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && model.hparams.n_embd == 2048;
         lookahead.init((int32_t) n_slots, n_expert, last_moe_layer,
-            [this](int layer, int expert, int slot) {
+            model.arch == LLM_ARCH_QWEN4EXP,
+            [this](int layer, int expert, int slot, uint64_t profile_epoch) {
                 if (slot < 0) {
-                    install_prefetch_into_window(layer, expert);
+                    install_prefetch_into_window(layer, expert, profile_epoch);
                 } else {
-                    read_expert_directv(layers[(size_t) layer], expert, slot);
+                    read_expert_directv(layers[(size_t) layer], expert, slot, false, true,
+                                        profile_epoch, true);
                 }
             });
         resolve_decode_window();
@@ -1101,7 +1504,14 @@ install_timing start_demand(
     /// 保留 `kSlotPending`：那是预读 worker 已认领、正在写的 slot。正常路径上
     /// 清空只发生在 prefill→decode 边界（那时没有 worker 在飞），但保留判断更安全
     /// —— 否则会把 worker 的位置标成空闲，主路径分配过去就撞车了。
-    static void clear_layer_cache(layer_state & st) {
+    void clear_layer_cache(layer_state & st) {
+        const int layer = int(&st - layers.data());
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+        if (qwen4_stage_slot_count > 0) retire_staging(st, layer);
+#endif
+        for (int32_t expert : st.slot_to_expert) {
+            profile_prefetch_evicted(st, layer, expert);
+        }
         for (auto & e : st.slot_to_expert) {
             if (e != kSlotPending) {
                 e = kSlotFree;
@@ -1111,6 +1521,7 @@ install_timing start_demand(
         std::fill(st.published.begin(), st.published.end(), -1);
         std::fill(st.expert_to_slot.begin(), st.expert_to_slot.end(), kSlotFree);
         std::fill(st.decode_pins.begin(), st.decode_pins.end(), 0);
+        std::fill(st.profiled_prefetch.begin(), st.profiled_prefetch.end(), 0);
         st.protected_cache.reset(st.slot_to_expert);
     }
 
@@ -1133,7 +1544,8 @@ install_timing start_demand(
     ///   false → 在**预读区**里挑（预读用；统一模式下就是整层窗口）
     ///
     /// 返回 -1 = 该专家已在窗口里，或无处可放。
-    int32_t claim_slot_in_window(layer_state & st, int32_t expert, bool cache_only) {
+    int32_t claim_slot_in_window(layer_state & st, int32_t expert, bool cache_only,
+                                 uint64_t profile_epoch = 0, bool asynchronous = false) {
         if (decode_window <= 0 || expert < 0 || expert >= n_expert) {
             return -1;
         }
@@ -1176,6 +1588,8 @@ install_timing start_demand(
         }
         const int32_t evicted = st.slot_to_expert[(size_t) slot];
         if (evicted >= 0) {
+            profile_prefetch_evicted(st, int(&st - layers.data()), evicted,
+                                     profile_epoch, asynchronous);
             st.expert_to_slot[(size_t) evicted] = kSlotFree;
         }
         st.slot_to_expert[(size_t) slot] = kSlotPending;   // 认领，内容尚未写入
@@ -1184,9 +1598,14 @@ install_timing start_demand(
 
     /// 读完后登记为有效缓存条目。**调用方必须已持 st.mutex**。
     /// 返回是否真的登记（专家在读盘期间被主路径抢先装好时不登记，丢弃这份）。
-    bool publish_slot_in_window(layer_state & st, int32_t expert, int32_t slot) {
+    bool publish_slot_in_window(layer_state & st, int32_t expert, int32_t slot,
+                                uint64_t profile_epoch = 0, bool asynchronous = false) {
         // 读盘期间主路径可能已经把同一个专家装好了（它自己读的），那就丢弃这份。
         if (st.expert_to_slot[(size_t) expert] >= 0) {
+            ggml_expert_io_metrics delta{};
+            delta.prefetch_wasted = 1;
+            if (asynchronous) profile_record_async(profile_epoch, int(&st - layers.data()), delta);
+            else profile_record(int(&st - layers.data()), delta);
             st.slot_to_expert[(size_t) slot] = kSlotFree;
             return false;
         }
@@ -1194,10 +1613,13 @@ install_timing start_demand(
         st.expert_to_slot[(size_t) expert] = slot;
         st.slot_age[(size_t) slot] = ++st.age;
         st.n_prefetch_published++;
+        ensure_profile_prefetch_tracking(st);
+        if (!st.profiled_prefetch.empty())
+            st.profiled_prefetch[(size_t) expert] = profile_epoch;
         return true;
     }
 
-    void install_prefetch_into_window(int layer, int32_t expert) {
+    void install_prefetch_into_window(int layer, int32_t expert, uint64_t profile_epoch = 0) {
         if (layer < 0 || layer >= (int) layers.size() || decode_window <= 0 || prefetch_slots <= 0) {
             return;
         }
@@ -1205,6 +1627,7 @@ install_timing start_demand(
         if (!st.enabled || expert < 0 || expert >= n_expert) {
             return;
         }
+        profile_prefetch_begin(st, profile_epoch);
 
         // 只在**预读暂存区** [window_start + c, window_start + c + K) 里分配。
         // 这一块每步重填，不参与跨 token 的 LRU 淘汰 —— 所以预读**不会**把缓存的
@@ -1215,17 +1638,27 @@ install_timing start_demand(
         int32_t slot = -1;
         {
             std::lock_guard<std::mutex> lock(st.mutex);
-            slot = claim_slot_in_window(st, expert, /*cache_only=*/false);
+            slot = claim_slot_in_window(st, expert, /*cache_only=*/false, profile_epoch, true);
+            if (slot >= 0 && profile_epoch != 0 && st.profile_prefetch_arm_epoch != profile_epoch) {
+                st.profile_prefetch_arm_ns = now_ns();
+                st.profile_prefetch_arm_epoch = profile_epoch;
+            }
         }
         if (slot < 0) {
+            profile_prefetch_end(st, profile_epoch);
             return;
         }
 
         // 锁外读盘：这一步不再阻塞主线程。
-        read_expert_directv(st, expert, slot, true);
-
-        std::lock_guard<std::mutex> lock(st.mutex);
-        publish_slot_in_window(st, expert, slot);
+        try {
+            read_expert_directv(st, expert, slot, true, true, profile_epoch, true);
+            std::lock_guard<std::mutex> lock(st.mutex);
+            publish_slot_in_window(st, expert, slot, profile_epoch, true);
+        } catch (...) {
+            profile_prefetch_end(st, profile_epoch);
+            throw;
+        }
+        profile_prefetch_end(st, profile_epoch);
     }
 
     /// ── 缓存预热（LLAMA_MOE_PREWARM）───────────────────────────────────
@@ -1670,8 +2103,9 @@ install_timing start_demand(
     }
 
     // read one contiguous file span into several disjoint buffers, adjusting the iovecs on partial reads
-    void readv_span(int fd, size_t offset, const struct iovec * iov, int niov) {
+    uint64_t readv_span(int fd, size_t offset, const struct iovec * iov, int niov) {
         GGML_ASSERT(niov > 0 && niov <= kMoeSsdMaxIov);
+        uint64_t successful_calls = 0;
         {
             size_t n = 0;
             for (int i = 0; i < niov; ++i) {
@@ -1719,8 +2153,40 @@ install_timing start_demand(
                 throw std::runtime_error(format(
                     "failed to read MoE experts at offset %zu", offset + done));
             }
+            ++successful_calls;
             done += (size_t) result;
         }
+        return successful_calls;
+    }
+
+    void profile_read(const layer_state & state, uint64_t calls, size_t read_bytes,
+                      int64_t read_ns, size_t resident_bytes, bool prefetch,
+                      int loaded_experts, uint64_t profile_epoch = 0,
+                      bool asynchronous = false,
+                      ggml_expert_io_metrics * aggregate = nullptr) const {
+        if (asynchronous ? (model.arch != LLM_ARCH_QWEN4EXP || profile_epoch == 0)
+                         : !profile_qwen4_active()) return;
+        ggml_expert_io_metrics delta{};
+        delta.read_calls = calls;
+        delta.read_bytes = read_bytes;
+        delta.read_us = calls ? (uint64_t) std::max<int64_t>(0, read_ns) / 1000 : 0;
+        delta.resident_cache_bytes = resident_bytes;
+        if (prefetch) {
+            delta.prefetch_reads = (uint64_t) loaded_experts;
+            delta.prefetch_bytes = read_bytes + resident_bytes;
+        }
+        if (aggregate) {
+            aggregate->read_calls += delta.read_calls;
+            aggregate->read_bytes += delta.read_bytes;
+            aggregate->read_us += delta.read_us;
+            aggregate->resident_cache_bytes += delta.resident_cache_bytes;
+            aggregate->prefetch_reads += delta.prefetch_reads;
+            aggregate->prefetch_bytes += delta.prefetch_bytes;
+            return;
+        }
+        const int layer = int(&state - layers.data());
+        if (asynchronous) profile_record_async(profile_epoch, layer, delta);
+        else profile_record(layer, delta);
     }
 
     bool copy_from_loop_cache(const layer_state & state, const pending_install & item) {
@@ -1752,7 +2218,10 @@ install_timing start_demand(
 
     // Reads contiguous packed experts with one preadv, writing each family directly into its slot.
     int64_t read_experts_directv(const layer_state & state, const pending_install * items, int count,
-                                 bool window_mode) {
+                                 bool window_mode, bool prefetch = false,
+                                 uint64_t profile_epoch = 0, bool asynchronous = false,
+                                 ggml_expert_io_metrics * profile_aggregate = nullptr,
+                                 uint8_t * staging_destination = nullptr) {
         // 诊断：LLAMA_MOE_SKIP_READ=1 时走完所有记账但不真读盘。
         //
         // 目的是把「CPU 段 + 每层往返」的成本和「真读盘」的成本分开：
@@ -1765,14 +2234,9 @@ install_timing start_demand(
         //   2 skip    ：完全不读
         // 判定：若 0 >> 1 ≈ 2 → 成本在「写 GPU 缓冲区」（缓存行失效）；
         //       若 0 ≈ 1 >> 2 → 单纯是 I/O 本身。
-        static const int mode = [] {
-            const char * d = std::getenv("LLAMA_MOE_DUMMY_READ");
-            if (d && *d && *d != '0') return 1;
-            const char * s = std::getenv("LLAMA_MOE_SKIP_READ");
-            if (s && *s && *s != '0') return 2;
-            return 0;
-        }();
-        if (mode == 0 && window_mode && count == 1 && copy_from_loop_cache(state, items[0])) {
+        const int mode = expert_read_mode();
+        if (mode == 0 && window_mode && count == 1 && !staging_destination &&
+                copy_from_loop_cache(state, items[0])) {
             return 0;
         }
 
@@ -1801,24 +2265,37 @@ install_timing start_demand(
             }
         }
         auto * packed = window_mode ? state.decode_pack : state.prompt_pack;
+        if (staging_destination && (!window_mode || !packed)) {
+            throw std::runtime_error("Qwen4 staging read requires a packed decode destination");
+        }
         if (mode == 0 && packed) {
             struct iovec dst[ kMoeSsdMaxIov ];
-            for (int i = 0; i < count; ++i) dst[i] = {packed + items[i].slot*stride, stride};
+            if (staging_destination && count != 1) {
+                throw std::runtime_error("Qwen4 staging read requires one packed expert");
+            }
+            for (int i = 0; i < count; ++i) {
+                dst[i] = {staging_destination ? staging_destination : packed + items[i].slot*stride, stride};
+            }
             const int64_t start = now_ns();
             const size_t offset = base + size_t(items[0].expert)*stride;
+            uint64_t calls = 0;
+            size_t resident_bytes = 0;
 #ifdef __APPLE__
             if (window_mode && count == 1 && state.copy_resident(dst[0].iov_base, offset, stride)) {
                 io_bytes_all.fetch_add(stride, std::memory_order_relaxed);
                 io_calls_all.fetch_add(1, std::memory_order_relaxed);
+                resident_bytes = stride;
             } else
 #endif
             {
-                readv_span(fd_for(path), offset, dst, count);
+                calls = readv_span(fd_for(path), offset, dst, count);
             }
             const auto dt = now_ns() - start;
             stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
             stats.n_bytes.fetch_add(count*stride, std::memory_order_relaxed);
             stats.n_miss.fetch_add(count, std::memory_order_relaxed);
+            profile_read(state, calls, calls ? count*stride : 0, dt, resident_bytes, prefetch,
+                         count, profile_epoch, asynchronous, profile_aggregate);
             return dt;
         }
         size_t nbytes = 0;
@@ -1853,17 +2330,25 @@ install_timing start_demand(
         }
 
         const int64_t t0 = now_ns();
-        readv_span(fd, offset, iov, n_iov);
+        const uint64_t calls = readv_span(fd, offset, iov, n_iov);
         const int64_t dt = now_ns() - t0;
         stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
         stats.n_bytes.fetch_add(nbytes, std::memory_order_relaxed);
         stats.n_miss.fetch_add(count, std::memory_order_relaxed);
+        profile_read(state, calls, calls ? nbytes : 0, dt, 0, prefetch,
+                     count, profile_epoch, asynchronous, profile_aggregate);
         return dt;
     }
 
-    int64_t read_expert_directv(const layer_state & state, int32_t expert, int32_t slot, bool window_mode = false) {
+    int64_t read_expert_directv(const layer_state & state, int32_t expert, int32_t slot,
+                                bool window_mode = false, bool prefetch = false,
+                                uint64_t profile_epoch = 0, bool asynchronous = false,
+                                ggml_expert_io_metrics * profile_aggregate = nullptr,
+                                uint8_t * staging_destination = nullptr) {
         const pending_install item{expert, slot};
-        return read_experts_directv(state, &item, 1, window_mode);
+        return read_experts_directv(state, &item, 1, window_mode, prefetch,
+                                    profile_epoch, asynchronous, profile_aggregate,
+                                    staging_destination);
     }
 
     static const uint8_t * host_data(const ggml_tensor * tensor) {
@@ -2083,7 +2568,37 @@ install_timing start_demand(
             }
             decode_bytes += overflow;
         }
+        qwen4_stage_slot_count = supports_verification && lookahead.enabled && lookahead.read_n > 0 &&
+            qwen4_verify::prefetch_read_limit() > 0 && expert_read_mode() == 0
+            ? qwen4_stage_slots() : 0;
+        size_t staging_bytes = 0;
+        if (qwen4_stage_slot_count > 0) {
+            try {
+                for (auto & st : layers) {
+                    if (!st.enabled) continue;
+                    if (!st.decode_pack || !st.dec_pack_ok || st.dec_pack_stride == 0) {
+                        throw std::runtime_error("Qwen4 staging requires every packed decode layer");
+                    }
+                    for (int i = 0; i < qwen4_stage_slot_count; ++i) {
+                        st.staging[(size_t) i].payload.resize(st.dec_pack_stride);
+                        staging_bytes += st.dec_pack_stride;
+                    }
+                }
+            } catch (const std::exception & e) {
+                for (auto & st : layers) {
+                    for (auto & stage : st.staging) {
+                        std::vector<uint8_t>().swap(stage.payload);
+                    }
+                }
+                qwen4_stage_slot_count = 0;
+                moe_log("qwen4 staged prefetch disabled: %s", e.what());
+            }
+        }
         moe_log("packed streaming: prompt=%zu decode=%zu", prompt_bytes, decode_bytes);
+        if (qwen4_stage_slot_count > 0) {
+            moe_log("qwen4 staged prefetch: %d CPU slot(s)/layer, %.1f MiB host payload",
+                    qwen4_stage_slot_count, (double) staging_bytes / 1024.0 / 1024.0);
+        }
     }
 
     uint8_t * prefill_data = nullptr;
@@ -2533,6 +3048,7 @@ install_timing start_demand(
     int32_t decode_window = 0;
     int32_t window_max_rows = 1;
     bool supports_verification = false;
+    int qwen4_stage_slot_count = 0;
     /// 每层**预读暂存区**的 slot 数（= 预读深度 K）。
     ///
     /// 为什么单列一块：预读的条目是「下一步可能用到」，与「跨 token 复用」是两种
@@ -2576,6 +3092,54 @@ install_timing start_demand(
 
     std::atomic<bool> parked{false};
     std::mutex park_mutex;
+
+    bool profile_qwen4_active() const {
+        return model.arch == LLM_ARCH_QWEN4EXP && ggml_expert_io_profile_is_active();
+    }
+
+    void profile_record(int layer, const ggml_expert_io_metrics & delta) const {
+        if (profile_qwen4_active()) {
+            ggml_expert_io_profile_record(layer, &delta);
+        }
+    }
+
+    void profile_record_async(uint64_t epoch, int layer,
+                              const ggml_expert_io_metrics & delta) const {
+        if (model.arch == LLM_ARCH_QWEN4EXP && epoch != 0) {
+            ggml_expert_io_profile_record_for_cycle(epoch, layer, &delta);
+        }
+    }
+
+    void profile_prefetch_evicted(layer_state & state, int layer, int32_t expert,
+                                  uint64_t epoch = 0, bool asynchronous = false) {
+        if (expert < 0 || (size_t) expert >= state.profiled_prefetch.size() ||
+                !state.profiled_prefetch[(size_t) expert]) {
+            return;
+        }
+        const uint64_t submitted_cycle = state.profiled_prefetch[(size_t) expert];
+        state.profiled_prefetch[(size_t) expert] = 0;
+        ggml_expert_io_metrics delta{};
+        delta.prefetch_wasted = 1;
+        if (submitted_cycle != 0 && submitted_cycle == ggml_expert_io_profile_current_cycle()) {
+            ggml_expert_io_profile_record_for_cycle(submitted_cycle, layer, &delta);
+        }
+        GGML_UNUSED(epoch);
+        GGML_UNUSED(asynchronous);
+    }
+
+    void profile_prefetch_used(layer_state & state, int layer, int32_t expert,
+                               ggml_expert_io_metrics & delta) {
+        if (expert < 0 || (size_t) expert >= state.profiled_prefetch.size() ||
+                !state.profiled_prefetch[(size_t) expert]) {
+            return;
+        }
+        const uint64_t submitted_cycle = state.profiled_prefetch[(size_t) expert];
+        state.profiled_prefetch[(size_t) expert] = 0;
+        if (submitted_cycle != 0 && submitted_cycle == ggml_expert_io_profile_current_cycle()) {
+            delta.prefetch_used++;
+        }
+        (void) layer;
+    }
 
     // ── 命中率扫描（诊断，默认关闭）──────────────────────────────────────
     // LLAMA_MOE_SWEEP=<path> 打开，把每个 decode 步、每一层的原始记录写成一行：
@@ -2665,6 +3229,27 @@ install_timing start_demand(
                 path, li, total, (int) decode_window, prewarm_enabled ? "on" : "off");
         if (decode_window <= 0) {
             moe_log("prewarm: 窗口未开（LLAMA_MOE_DECODE_WINDOW=0），预热不会生效");
+        }
+    }
+
+    void ensure_profile_prefetch_tracking(layer_state & state) {
+        if (profile_qwen4_active() && state.profiled_prefetch.size() != (size_t) n_expert) {
+            state.profiled_prefetch.assign((size_t) n_expert, 0);
+        }
+    }
+
+    static void profile_prefetch_begin(layer_state & state, uint64_t epoch) {
+        if (epoch == 0) return;
+        state.profile_prefetch_pending_epoch.store(epoch, std::memory_order_relaxed);
+        state.profile_prefetch_pending.fetch_add(1, std::memory_order_release);
+    }
+
+    static void profile_prefetch_end(layer_state & state, uint64_t epoch) {
+        if (epoch == 0) return;
+        if (state.profile_prefetch_pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            uint64_t expected = epoch;
+            state.profile_prefetch_pending_epoch.compare_exchange_strong(
+                expected, 0, std::memory_order_relaxed);
         }
     }
 
@@ -3035,6 +3620,8 @@ void llama_moe_slot_runtime::process(
     }
 
     const int32_t n_rows = (int32_t) expert_ids->ne[1];
+    const bool profile_decode = pimpl->model.arch == LLM_ARCH_QWEN4EXP &&
+        n_rows >= 1 && n_rows <= 3 && ggml_expert_io_profile_is_active();
 
     const bool pipelined_prefill = pimpl->prefill_pipeline_enabled(n_rows);
     if (!pipelined_prefill && (pimpl->prefill_data || pimpl->prefill_layer >= 0)) {
@@ -3045,6 +3632,15 @@ void llama_moe_slot_runtime::process(
     const bool window_mode = pimpl->decode_window > 0 && n_rows <= pimpl->window_max_rows;
     auto & state = window_mode ? pimpl->decode_state(layer) : pimpl->layers[layer];
     const bool lookahead_step = window_mode && lookahead_prefetch_enabled();
+    const bool staged_verification = pimpl->qwen4_stage_slot_count > 0 &&
+        pimpl->supports_verification && pimpl->model.arch == LLM_ARCH_QWEN4EXP &&
+        window_mode && state.decode_pack && state.dec_pack_ok && n_rows > 1 &&
+        n_rows <= qwen4_verify::rows && qwen4_verify::prefetch_read_limit() > 0 &&
+        pimpl->lookahead.enabled && pimpl->lookahead.read_n > 0 && expert_read_mode() == 0;
+    int64_t profile_overlap_window_ns = 0;
+    uint64_t profile_prefetch_wait_us = 0;
+    const uint64_t profile_cycle = profile_decode
+        ? ggml_expert_io_profile_current_cycle() : 0;
     // Prefill overwrites the same storage: finish all previous prefetch reads first.
     if (!window_mode && pimpl->was_window) pimpl->lookahead.drain();
 
@@ -3068,10 +3664,39 @@ void llama_moe_slot_runtime::process(
     // 非窗口模式 worker 只写尾部乒乓区、不碰任何层锁，所以照旧在锁后 take 取结果。
     if (lookahead_step && window_mode) {
         std::vector<lookahead_expert_prefetch::hit> ignored;   // 窗口模式不返回 hit
-        pimpl->lookahead.take(layer, ignored);
+        pimpl->lookahead.take(layer, ignored, &profile_overlap_window_ns);
     }
 
+    const bool prefetch_pending = profile_cycle != 0 &&
+        state.profile_prefetch_pending.load(std::memory_order_acquire) != 0 &&
+        state.profile_prefetch_pending_epoch.load(std::memory_order_relaxed) == profile_cycle;
+    const int64_t prefetch_lock_start = prefetch_pending ? now_ns() : 0;
     std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.profile_prediction_epoch != profile_cycle) {
+        state.profile_prediction_epoch = 0;
+        state.profile_prediction_count = 0;
+        state.profile_prediction_uncached_mask = 0;
+    }
+    ++state.staging_demand_serial;
+    if (state.staging_demand_serial == 0) ++state.staging_demand_serial;
+    if (prefetch_pending) {
+        const int64_t waited_ns = now_ns() - prefetch_lock_start;
+        profile_prefetch_wait_us = (uint64_t) std::max<int64_t>(0, waited_ns) / 1000;
+    }
+    if (state.profile_prefetch_arm_ns > 0) {
+        if (profile_cycle != 0 && state.profile_prefetch_arm_epoch == profile_cycle) {
+            profile_overlap_window_ns = std::max<int64_t>(profile_overlap_window_ns,
+                now_ns() - state.profile_prefetch_arm_ns);
+        }
+        state.profile_prefetch_arm_ns = 0;
+        state.profile_prefetch_arm_epoch = 0;
+    }
+    if (profile_decode) pimpl->ensure_profile_prefetch_tracking(state);
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+    if (profile_decode && pimpl->qwen4_stage_slot_count > 0 && state.decode_pack) {
+        pimpl->profile_staging_capacity(state, layer, profile_cycle);
+    }
+#endif
 
     // 阶段切换：prefill 用的是整块 bank / prefill 共享视图，与每层窗口在物理上可能
     // 落在同一块内存，所以**进入窗口阶段时**必须把每层的映射整表清空。
@@ -3090,10 +3715,10 @@ void llama_moe_slot_runtime::process(
                 continue;
             }
             std::lock_guard<std::mutex> lk(st.mutex);
-            llama_moe_slot_runtime::impl::clear_layer_cache(st);
+            pimpl->clear_layer_cache(st);
         }
         // 当前层自己在锁内清（不用再锁）
-        llama_moe_slot_runtime::impl::clear_layer_cache(state);
+        pimpl->clear_layer_cache(state);
 
         // 缓存预热：窗口刚开、缓存刚清空（每轮生成都会走到这里一次）。
         //
@@ -3116,7 +3741,7 @@ void llama_moe_slot_runtime::process(
     pimpl->was_window = window_mode;
 
     if (pimpl->shared_bank && !window_mode) {
-        llama_moe_slot_runtime::impl::clear_layer_cache(state);
+        pimpl->clear_layer_cache(state);
     }
     std::vector<int32_t> experts;
     {
@@ -3127,6 +3752,9 @@ void llama_moe_slot_runtime::process(
     const size_t count = experts.size();
     std::vector<int32_t> slots(count);
     std::vector<uint8_t> requested(pimpl->n_expert, 0);
+    std::vector<uint8_t> route_rows;
+    if (profile_decode) route_rows.assign((size_t) pimpl->n_expert, 0);
+    ggml_expert_io_metrics profile_delta{};
 
     // 诊断：这个 token 里哪些**位置**会 miss（该位置还不在缓存里）。
     // 注意此时槽位分配还没做，所以只用 expert_to_slot 判断「已驻留」。
@@ -3145,6 +3773,46 @@ void llama_moe_slot_runtime::process(
             throw std::runtime_error("MoE expert id is out of range");
         }
         requested[experts[i]] = 1;
+        if (profile_decode && expert_ids->ne[0] > 0) {
+            const size_t row = i / (size_t) expert_ids->ne[0];
+            if (row < 3) route_rows[(size_t) experts[i]] |= uint8_t(1u << row);
+        }
+    }
+    if (profile_cycle != 0 && state.profile_prediction_epoch == profile_cycle) {
+        ggml_expert_io_metrics delta{};
+        for (size_t i = 0; i < state.profile_prediction_count; ++i) {
+            const int32_t expert = state.profile_prediction_candidates[i];
+            if (expert >= 0 && expert < pimpl->n_expert && requested[(size_t) expert]) {
+                delta.prefetch_matches++;
+                if (state.profile_prediction_uncached_mask & uint8_t(1u << i)) {
+                    delta.prefetch_uncached_matches++;
+                }
+            }
+        }
+        pimpl->profile_record_async(profile_cycle, layer, delta);
+        state.profile_prediction_epoch = 0;
+        state.profile_prediction_count = 0;
+        state.profile_prediction_uncached_mask = 0;
+    }
+    if (profile_decode) {
+        for (int32_t expert = 0; expert < pimpl->n_expert; ++expert) {
+            if (!requested[(size_t) expert]) continue;
+            const uint8_t rows = route_rows[(size_t) expert];
+            if ((rows & (rows - 1)) != 0) profile_delta.overlap_experts++;
+            const int32_t slot = state.expert_to_slot[(size_t) expert];
+            if (slot >= 0 && (size_t) slot < state.slot_to_expert.size() &&
+                    state.slot_to_expert[(size_t) slot] == expert) {
+                profile_delta.cache_hits++;
+                if (window_mode && state.protected_cache.enabled() &&
+                        (size_t) slot < state.protected_cache.group.size()) {
+                    if (state.protected_cache.group[(size_t) slot] == 1) profile_delta.recent_hits++;
+                    if (state.protected_cache.group[(size_t) slot] == 2) profile_delta.protected_hits++;
+                }
+            } else {
+                profile_delta.cache_misses++;
+            }
+            pimpl->profile_prefetch_used(state, layer, expert, profile_delta);
+        }
     }
     if (state.prompt_pack && !window_mode && (layer == 0 || (layer == pimpl->last_moe_layer && !pipelined_prefill))) {
         // At both boundaries the previous use of the bank is complete.
@@ -3179,7 +3847,9 @@ void llama_moe_slot_runtime::process(
     // 窗口模式的结果由 worker 直接写进目标窗口了，这里无事可做。
     if (lookahead_step && !window_mode) {
         std::vector<lookahead_expert_prefetch::hit> hits;
-        pimpl->lookahead.take(layer, hits);
+        int64_t overlap_ns = 0;
+        pimpl->lookahead.take(layer, hits, &overlap_ns);
+        profile_overlap_window_ns += overlap_ns;
         for (const auto & h : hits) {
             if (h.expert < 0 || h.expert >= pimpl->n_expert) {
                 continue;
@@ -3315,6 +3985,7 @@ void llama_moe_slot_runtime::process(
 
         const int32_t evicted = state.slot_to_expert[slot];
         if (evicted >= 0) {
+            pimpl->profile_prefetch_evicted(state, layer, evicted);
             state.expert_to_slot[evicted] = kSlotFree;
         }
         state.slot_age[slot] = ++state.age;
@@ -3323,6 +3994,17 @@ void llama_moe_slot_runtime::process(
         state.expert_to_slot[expert] = slot;
         pending.push_back({ expert, slot });
     }
+
+    std::vector<llama_moe_slot_runtime::impl::pending_install> staged_disk_pending;
+    const std::vector<llama_moe_slot_runtime::impl::pending_install> * demand_reads = &pending;
+    int64_t staging_service_ns = 0;
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+    if (staged_verification) {
+        staging_service_ns = pimpl->service_staging(state, layer, pending,
+            staged_disk_pending, profile_cycle);
+        demand_reads = &staged_disk_pending;
+    }
+#endif
 
     int n_unique = 0;
     for (int32_t expert = 0; expert < pimpl->n_expert; ++expert) {
@@ -3353,10 +4035,22 @@ void llama_moe_slot_runtime::process(
             auto & tgt = pimpl->decode_state(layer + 1);
             if (&tgt != &state) {
                 std::lock_guard<std::mutex> lk(tgt.mutex);
+                const bool profile_prefetch_batch = profile_cycle != 0 && state.decode_pack &&
+                    window_mode && tgt.decode_pack && pred.size() <= kQwen4PrefetchProfileCandidates;
+                tgt.profile_prediction_epoch = profile_prefetch_batch ? profile_cycle : 0;
+                tgt.profile_prediction_count = 0;
+                tgt.profile_prediction_uncached_mask = 0;
                 for (int32_t e : pred) {
-                    if (e >= 0 && e < pimpl->n_expert && tgt.expert_to_slot[(size_t) e] < 0) {
-                        need_read.push_back(e);
+                    if (e < 0 || e >= pimpl->n_expert) continue;
+                    if (profile_prefetch_batch &&
+                            tgt.profile_prediction_count < kQwen4PrefetchProfileCandidates) {
+                        const size_t i = tgt.profile_prediction_count++;
+                        tgt.profile_prediction_candidates[i] = e;
+                        if (tgt.expert_to_slot[(size_t) e] < 0) {
+                            tgt.profile_prediction_uncached_mask |= uint8_t(1u << i);
+                        }
                     }
+                    if (tgt.expert_to_slot[(size_t) e] < 0) need_read.push_back(e);
                 }
             }
         }
@@ -3387,15 +4081,23 @@ void llama_moe_slot_runtime::process(
     const bool dense_prefill = pimpl->model.arch != LLM_ARCH_INKLING2_LOOP ||
         pending.size()*4 >= (size_t) pimpl->n_expert*3;
     const bool read_pack = pipelined_prefill && (dense_prefill || pimpl->prefill_layer == layer);
-    const llama_moe_slot_runtime::impl::install_timing timing =
+    llama_moe_slot_runtime::impl::install_timing timing =
         (window_mode && !pending.empty())
-        ? pimpl->start_demand(state, pending)
+        ? pimpl->start_demand(state, *demand_reads)
         : read_pack
             ? pimpl->install_prefill_pipeline(layer, pending, dense_prefill)
             : pimpl->install_pending(state, pending, window_mode);
 #if defined(__APPLE__) && defined(GGML_USE_METAL)
+    timing.wall_ns += staging_service_ns;
+#endif
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
     if (window_mode && state.decode_pack && pimpl->demand_next_layer >= 0) {
-        pimpl->queue_predictions(pimpl->demand_next_layer, pimpl->demand_next);
+        const int verify_read_cap = qwen4_verify::prefetch_read_limit();
+        const bool verification_prefetch = pimpl->supports_verification && n_rows > 1 &&
+            n_rows <= qwen4_verify::rows && verify_read_cap > 0;
+        const int max_reads = verification_prefetch ? verify_read_cap : pimpl->lookahead.read_n;
+        pimpl->queue_predictions(pimpl->demand_next_layer, pimpl->demand_next, max_reads,
+                                 verification_prefetch);
     }
 #endif
     if (!read_pack && pimpl->prefill_data && layer + 1 == (int) pimpl->layers.size()) {
@@ -3432,6 +4134,18 @@ void llama_moe_slot_runtime::process(
     const int n_used = (int) expert_ids->ne[0];
     const int n_miss = (int) pending.size();
     const int n_hit = n_unique - n_miss;
+    if (profile_decode) {
+        profile_delta.requested_experts = (uint64_t) n_unique;
+        profile_delta.loaded_experts = pending.size();
+        profile_delta.loaded_bytes = timing.bytes;
+        profile_delta.install_wall_us = (uint64_t) std::max<int64_t>(0, timing.wall_ns) / 1000;
+        profile_delta.prefetch_overlap_us =
+            (uint64_t) std::max<int64_t>(0, profile_overlap_window_ns) / 1000;
+        profile_delta.prefetch_wait_us = profile_prefetch_wait_us;
+        profile_delta.prefetch_waits = profile_prefetch_wait_us > 0 ? 1 : 0;
+        profile_delta.overflow = (uint64_t) transient;
+        pimpl->profile_record(layer, profile_delta);
+    }
 
     if (layer == 0) {
         if (pimpl->cur.n_layers > 0) {

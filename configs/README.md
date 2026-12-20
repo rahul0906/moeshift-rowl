@@ -30,7 +30,9 @@ expert streaming, add its GGUF path and alias to the configuration:
 The `env` object and `moe-experts` are optional. Other generic arguments in the
 reference below remain available. Omit `moe-prefill-bank`, `moe-decode-bank`,
 `prefill-max-tokens` and expert runtime `env` settings for ordinary model configurations;
-they are rejected without `moe-experts`. Loading directly from GGUF uses the standard defaults
+they are rejected without `moe-experts`. The diagnostic `LLAMA_MOE_MTP_PROFILE`
+setting is also available without `moe-experts` and only records Qwen4 generation.
+Loading directly from GGUF uses the standard defaults
 unless a generic argument is explicitly configured; it does not enable adaptive
 expert banks, growing KV buffers or the GPU keepalive.
 
@@ -223,6 +225,8 @@ The policy scores actual router demand with a 32-step half-life.
 | `args.model`, `args.moe-experts` | First GGUF shard (required); matching expert directory/manifest for SSD profiles |
 | `args.mmproj` | Optional path to the matching GGUF vision projector for image input in chat |
 | `args.spec-type` | Defaults to `none`. Only an explicit `draft-mtp` enables [MTP verification](../docs/les/qwen4-verification.md) on Qwen4 with an appended prediction block. This requires extra worker memory. |
+| `env.LLAMA_MOE_MTP_PROFILE` | Defaults to `0`; set to `1` to write one `[mtp-profile]` JSON line per Qwen4 text-generation request to the worker log. It records microsecond phase totals, verification row/acceptance groups and bounded cycle latency estimates. It measures post-first-token generation cycles; prompt evaluation and the first sample from prompt logits are excluded. This setting does not enable MTP. |
+| `env.LLAMA_MOE_METAL_OP_PROFILE` | Defaults to `0`; set to `1` to include categorized valid Metal GPU segment durations and counts in the profile. Requires `env.LLAMA_MOE_MTP_PROFILE` set to `1`. |
 | `args.alias` | Model ID; must equal its key under `models` |
 | `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `1` checkpoint |
 | `args.threads` | `8` CPU threads for Qwen4 and Inkling, `10` for Flash Next |
@@ -235,9 +239,34 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `6` extra slots for Qwen4 and Inkling, `24` for Flash Next. [Packed Qwen4](../docs/les/protected-decode-cache.md#slot-ownership) also assigns four base slots to the protected tier when enabled. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH` | `1`; enable predictive expert reads |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Reserve `3` prefetch slots and read at most `2` experts. [Qwen4-35B-A3B](../docs/les/protected-decode-cache.md#slot-ownership) ranks eight candidates and skips cache hits. |
+| `env.LLAMA_MOE_QWEN4_VERIFY_PREFETCH` | Experimental Qwen4 verification prefetch limit: `0` (default, off), `1` or `2` next-layer experts prefetched from the first verification row in 2-row or 3-row verification. This does not raise the read limit set by `LLAMA_MOE_PREFETCH_READ`. |
+| `env.LLAMA_MOE_QWEN4_STAGE_SLOTS` | Experimental packed Qwen4 multirow verification staging: `0` (default, off), `1` or `2` staging slots. Use with `args.spec-type` set to `draft-mtp`. Staging follows `LLAMA_MOE_QWEN4_VERIFY_PREFETCH` and the global `LLAMA_MOE_PREFETCH_READ` budget; it raises neither limit. |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; overlap prefill reads with computation |
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
+
+### Qwen4 MTP profile output
+
+To enable the diagnostic, add `"LLAMA_MOE_MTP_PROFILE": 1` to the Qwen4
+model's existing `env` object. Keep `args.spec-type` at `none` to record the
+ordinary decode path, or set it to `draft-mtp` to profile the MTP path. The
+output is one compact JSON record per text-generated response, prefixed with
+`[mtp-profile] ` and written to the worker log. `mtp_enabled` identifies the
+path used by that request. Records are emitted only for Qwen4Exp text
+generation, without image input; prompt evaluation and the first sample from
+prompt logits are excluded.
+
+The top-level `drafted` and `accepted` counts follow the server's request-level
+draft statistics. `groups` classify each target verification attempt by its
+row count and accepted draft count; a retry contributes another group cycle.
+`retries` counts checkpoint restores followed by another verification attempt,
+and `fallbacks` counts an MTP draft request that produced no draft and continued
+with ordinary sampling. `state_commit` times accepted-token and prompt updates;
+`rollback` times checkpoint restores and removal of rejected target rows. The
+`cycle_us_p50`, `cycle_us_p95` and `cycle_us_p99`
+values use 1 ms upper-bound buckets through 512 ms; values beyond that range
+use the largest observed duration. Timings are diagnostic aggregates, not a
+benchmark result.
 
 Use the argument names as CLI overrides (`--ctx-size`, `--threads`, etc.).
 `--no-mmap true/false` overrides its JSON boolean. Cache overrides are

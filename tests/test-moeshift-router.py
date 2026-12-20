@@ -102,6 +102,15 @@ class RouterFixture(unittest.TestCase):
             value["args"].update({"alias": name, "model": f"{name}.gguf", "ctx-size": ctx})
             value["env"]["LLAMA_MOE_DECODE_WINDOW"] = ctx // 1024
             value["env"]["LLAMA_MOE_PROTECTED_SLOTS"] = 0
+            if name == "a":
+                value["env"]["LLAMA_MOE_MTP_PROFILE"] = 1
+                value["env"]["LLAMA_MOE_METAL_OP_PROFILE"] = 1
+                value["env"]["LLAMA_MOE_QWEN4_VERIFY_PREFETCH"] = 2
+                value["env"]["LLAMA_MOE_QWEN4_STAGE_SLOTS"] = 2
+            if name == "fail":
+                value["env"]["LLAMA_MOE_METAL_OP_PROFILE"] = 0
+                value["env"]["LLAMA_MOE_QWEN4_VERIFY_PREFETCH"] = 0
+                value["env"]["LLAMA_MOE_QWEN4_STAGE_SLOTS"] = 0
             if name == "b":
                 for key in ("moe-experts", "moe-prefill-bank", "moe-decode-bank", "prefill-max-tokens"):
                     value["args"].pop(key, None)
@@ -169,6 +178,69 @@ class RouterTest(RouterFixture):
                     "LES_BLOCK_DIAG", "MB_DUMP_INP_EMBD"):
             self.assertNotIn(key, worker["env"])
         self.assertEqual(worker["env"]["LLAMA_MOE_DECODE_WINDOW"], "2")
+        self.assertEqual(worker["env"]["LLAMA_MOE_MTP_PROFILE"], "1")
+        self.assertEqual(worker["env"]["LLAMA_MOE_METAL_OP_PROFILE"], "1")
+        self.assertEqual(worker["env"]["LLAMA_MOE_QWEN4_VERIFY_PREFETCH"], "2")
+        self.assertEqual(worker["env"]["LLAMA_MOE_QWEN4_STAGE_SLOTS"], "2")
+
+    def test_reject_invalid_qwen4_verify_prefetch_values(self):
+        for value in (-1, 3, "01", "1.0", True, 1.5):
+            with self.subTest(value=value):
+                config = json.loads(json.dumps(self.config))
+                config["models"]["a"]["env"]["LLAMA_MOE_QWEN4_VERIFY_PREFETCH"] = value
+                config["port"] = free_port()
+                path = self.root / "invalid-qwen4-verify-prefetch.json"
+                path.write_text(json.dumps(config))
+                result = subprocess.run([BINARY, "--config", str(path)], capture_output=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"LLAMA_MOE_QWEN4_VERIFY_PREFETCH", result.stderr)
+
+    def test_reject_invalid_qwen4_stage_slots_values(self):
+        for value in (-1, 3, "01", "1.0", True, 1.5):
+            with self.subTest(value=value):
+                config = json.loads(json.dumps(self.config))
+                config["models"]["a"]["env"]["LLAMA_MOE_QWEN4_STAGE_SLOTS"] = value
+                config["port"] = free_port()
+                path = self.root / "invalid-qwen4-stage-slots.json"
+                path.write_text(json.dumps(config))
+                result = subprocess.run([BINARY, "--config", str(path)], capture_output=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"LLAMA_MOE_QWEN4_STAGE_SLOTS", result.stderr)
+
+    def test_reject_invalid_mtp_profile_value(self):
+        config = json.loads(json.dumps(self.config))
+        config["models"]["a"]["env"]["LLAMA_MOE_MTP_PROFILE"] = "enabled"
+        config["port"] = free_port()
+        path = self.root / "invalid-mtp-profile.json"
+        path.write_text(json.dumps(config))
+
+        result = subprocess.run([BINARY, "--config", str(path)], capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"LLAMA_MOE_MTP_PROFILE", result.stderr)
+
+    def test_reject_invalid_metal_op_profile_values(self):
+        for value in (-1, 2, "00", "1.0", True, 1.5):
+            with self.subTest(value=value):
+                config = json.loads(json.dumps(self.config))
+                config["models"]["a"]["env"]["LLAMA_MOE_METAL_OP_PROFILE"] = value
+                config["port"] = free_port()
+                path = self.root / "invalid-metal-op-profile.json"
+                path.write_text(json.dumps(config))
+                result = subprocess.run([BINARY, "--config", str(path)], capture_output=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"LLAMA_MOE_METAL_OP_PROFILE", result.stderr)
+
+    def test_metal_op_profile_requires_mtp_profile(self):
+        config = json.loads(json.dumps(self.config))
+        config["models"]["a"]["env"]["LLAMA_MOE_MTP_PROFILE"] = 0
+        config["models"]["a"]["env"]["LLAMA_MOE_METAL_OP_PROFILE"] = 1
+        config["port"] = free_port()
+        path = self.root / "metal-op-profile-without-mtp-profile.json"
+        path.write_text(json.dumps(config))
+
+        result = subprocess.run([BINARY, "--config", str(path)], capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"LLAMA_MOE_METAL_OP_PROFILE=1 requires LLAMA_MOE_MTP_PROFILE=1", result.stderr)
 
     def test_reject_parallel_and_external_host(self):
         for args in (("--parallel", "2"), ("--host", "0.0.0.0")):
@@ -191,6 +263,10 @@ class RouterTest(RouterFixture):
         self.stop()
         del self.config["models"]["b"]
         self.config["models"]["a"]["args"]["spec-type"] = "draft-mtp"
+        self.config["models"]["a"]["env"]["LLAMA_MOE_MTP_PROFILE"] = 0
+        self.config["models"]["a"]["env"]["LLAMA_MOE_METAL_OP_PROFILE"] = 0
+        self.config["models"]["a"]["env"]["LLAMA_MOE_QWEN4_VERIFY_PREFETCH"] = 1
+        self.config["models"]["a"]["env"]["LLAMA_MOE_QWEN4_STAGE_SLOTS"] = 1
         self.path.write_text(json.dumps(self.config))
         self.proc = subprocess.Popen(
             [BINARY, "--config", str(self.path), "--ctx-size", "8192", "--timeout", "1200",
@@ -208,6 +284,10 @@ class RouterTest(RouterFixture):
         response = self.infer("a")
         self.assertEqual(response["args"]["--ctx-size"], "8192")
         self.assertEqual(response["args"]["--spec-type"], "draft-mtp")
+        self.assertEqual(response["env"]["LLAMA_MOE_MTP_PROFILE"], "0")
+        self.assertEqual(response["env"]["LLAMA_MOE_METAL_OP_PROFILE"], "0")
+        self.assertEqual(response["env"]["LLAMA_MOE_QWEN4_VERIFY_PREFETCH"], "1")
+        self.assertEqual(response["env"]["LLAMA_MOE_QWEN4_STAGE_SLOTS"], "1")
         self.assertEqual(response["args"]["--timeout"], "1200")
         self.assertEqual(response["env"]["LLAMA_MOE_PROTECTED_SLOTS"], "23")
 

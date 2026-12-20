@@ -227,7 +227,9 @@ void validate_config(const json & config, const std::filesystem::path & base, st
     const std::set<std::string> allowed_env{
         "LLAMA_GPU_KEEPALIVE", "LLAMA_MOE_DECODE_WINDOW", "LLAMA_MOE_LOOKAHEAD_PREFETCH",
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
-        "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET"};
+        "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET",
+        "LLAMA_MOE_MTP_PROFILE", "LLAMA_MOE_METAL_OP_PROFILE", "LLAMA_MOE_QWEN4_VERIFY_PREFETCH",
+        "LLAMA_MOE_QWEN4_STAGE_SLOTS"};
     for (const auto & entry : models.items()) {
         scalar(entry.key());
         check_keys(entry.value(), {"args", "env"});
@@ -235,14 +237,48 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         const auto env = entry.value().value("env", json::object());
         check_keys(args, moeshift_model_options);
         check_keys(env, allowed_env);
+        if (env.contains("LLAMA_MOE_MTP_PROFILE")) {
+            const auto value = scalar(env.at("LLAMA_MOE_MTP_PROFILE"));
+            require(value == "0" || value == "1", "LLAMA_MOE_MTP_PROFILE must be 0 or 1");
+        }
+        if (env.contains("LLAMA_MOE_METAL_OP_PROFILE")) {
+            const auto & setting = env.at("LLAMA_MOE_METAL_OP_PROFILE");
+            const auto value = setting.is_string() ? setting.get<std::string>() :
+                    setting.is_number_integer() ? setting.dump() : "";
+            require(value == "0" || value == "1", "LLAMA_MOE_METAL_OP_PROFILE must be 0 or 1");
+            if (value == "1") {
+                require(env.contains("LLAMA_MOE_MTP_PROFILE") &&
+                                scalar(env.at("LLAMA_MOE_MTP_PROFILE")) == "1",
+                        "LLAMA_MOE_METAL_OP_PROFILE=1 requires LLAMA_MOE_MTP_PROFILE=1");
+            }
+        }
+        if (env.contains("LLAMA_MOE_QWEN4_VERIFY_PREFETCH")) {
+            const auto & setting = env.at("LLAMA_MOE_QWEN4_VERIFY_PREFETCH");
+            const auto value = setting.is_string() ? setting.get<std::string>() :
+                    setting.is_number_integer() ? setting.dump() : "";
+            require(value == "0" || value == "1" || value == "2",
+                    "LLAMA_MOE_QWEN4_VERIFY_PREFETCH must be 0, 1 or 2");
+        }
+        if (env.contains("LLAMA_MOE_QWEN4_STAGE_SLOTS")) {
+            const auto & setting = env.at("LLAMA_MOE_QWEN4_STAGE_SLOTS");
+            const auto value = setting.is_string() ? setting.get<std::string>() :
+                    setting.is_number_integer() ? setting.dump() : "";
+            require(value == "0" || value == "1" || value == "2",
+                    "LLAMA_MOE_QWEN4_STAGE_SLOTS must be 0, 1 or 2");
+        }
         resolve_path(base, args.at("model"));
         if (args.contains("mmproj")) resolve_path(base, args.at("mmproj"));
         if (args.contains("moe-experts")) resolve_path(base, args.at("moe-experts"));
+        bool has_expert_env = false;
+        for (const auto & setting : env.items()) {
+            has_expert_env |= setting.key() != "LLAMA_MOE_MTP_PROFILE" &&
+                    setting.key() != "LLAMA_MOE_METAL_OP_PROFILE";
+        }
         if (!args.contains("moe-experts")) {
             for (const auto & key : {"moe-prefill-bank", "moe-decode-bank", "prefill-max-tokens"}) {
                 require(!args.contains(key), std::string(key) + " requires moe-experts");
             }
-            require(env.empty(), "Expert runtime environment settings require moe-experts");
+            require(!has_expert_env, "Expert runtime environment settings require moe-experts");
         }
         require(args.at("alias").is_string(), "alias must be a string");
         const auto alias = scalar(args.at("alias"));

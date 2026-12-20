@@ -512,12 +512,24 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 &inject, il);
 
         ggml_tensor * lookahead_next = nullptr;
-        if (moe_slots && moe_slots->lookahead_prefetch_enabled() && moe_decode_phase && n_tokens == 1 &&
-            il + 1 < n_main && model.layers[il + 1].ffn_gate_inp != nullptr) {
-            ggml_tensor * prefetch_router_logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, cur);
+        const bool verification_prefetch = moe_slots && moe_slots->supports_verification() &&
+            n_tokens >= 2 && n_tokens <= qwen4_verify::rows &&
+            cur->ne[0] == n_embd && cur->ne[1] == n_tokens &&
+            qwen4_verify::prefetch_read_limit() > 0;
+        if (moe_slots && moe_slots->lookahead_prefetch_enabled() && moe_decode_phase &&
+            (n_tokens == 1 || verification_prefetch) && il + 1 < n_main &&
+            model.layers[il + 1].ffn_gate_inp != nullptr) {
+            ggml_tensor * lookahead_input = cur;
+            if (verification_prefetch) {
+                // Verification batches use only their first row for next-layer lookahead.
+                lookahead_input = ggml_view_2d(ctx0, cur, n_embd, 1, cur->nb[1], 0);
+            }
+            // Preserve the existing candidate count; the slot manager applies the
+            // global read budget and the verification-specific submitted-read cap.
+            const int depth = use_35b_decode() || verification_prefetch
+                ? 8 : moe_slots->lookahead_prefetch_depth();
+            ggml_tensor * prefetch_router_logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, lookahead_input);
             cb(prefetch_router_logits, "prefetch_router_logits", il);
-            // The slot manager skips cached candidates before applying the read budget.
-            const int depth = use_35b_decode() ? 8 : moe_slots->lookahead_prefetch_depth();
             lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, depth));
             cb(lookahead_next, "prefetch_topk", il);
             ggml_build_forward_expand(gf, lookahead_next);

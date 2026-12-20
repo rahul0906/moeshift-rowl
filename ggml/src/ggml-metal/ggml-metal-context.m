@@ -11,7 +11,11 @@
 
 #import <Metal/Metal.h>
 
+#include <stdlib.h>
+#include <math.h>
+
 #include "bridge.h"
+#include "ggml-expert-profile.h"
 
 #undef MIN
 #undef MAX
@@ -20,9 +24,40 @@
 
 // max number of MTLCommandBuffer used to submit a graph for processing
 #define GGML_METAL_MAX_COMMAND_BUFFERS 8
+#define GGML_METAL_MAX_PROFILE_COMMAND_BUFFERS 1024
 
 struct ggml_metal_command_buffer {
     id<MTLCommandBuffer> obj;
+};
+
+enum ggml_metal_profile_group {
+    GGML_METAL_PROFILE_GROUP_NONE,
+    GGML_METAL_PROFILE_GROUP_ROUTER,
+    GGML_METAL_PROFILE_GROUP_RESIDENT,
+    GGML_METAL_PROFILE_GROUP_MISSING,
+    GGML_METAL_PROFILE_GROUP_AGGREGATE,
+    GGML_METAL_PROFILE_GROUP_ATTENTION,
+    GGML_METAL_PROFILE_GROUP_SHARED,
+    GGML_METAL_PROFILE_GROUP_OUTPUT,
+    GGML_METAL_PROFILE_GROUP_OTHER,
+    GGML_METAL_PROFILE_GROUP_FULL,
+    GGML_METAL_PROFILE_GROUP_LINEAR,
+    GGML_METAL_PROFILE_GROUP_QKV,
+    GGML_METAL_PROFILE_GROUP_STATE,
+    GGML_METAL_PROFILE_GROUP_CONV,
+    GGML_METAL_PROFILE_GROUP_HC,
+    GGML_METAL_PROFILE_GROUP_NORM,
+    GGML_METAL_PROFILE_GROUP_PROJECTION,
+    GGML_METAL_PROFILE_GROUP_GATE,
+    GGML_METAL_PROFILE_GROUP_VOCAB,
+};
+
+struct ggml_metal_profile_command_buffer {
+    id<MTLCommandBuffer> obj;
+    uint64_t cycle;
+    uint64_t sequence;
+    int32_t layer;
+    enum ggml_metal_profile_group group;
 };
 
 struct ggml_metal {
@@ -76,6 +111,14 @@ struct ggml_metal {
     // extra command buffers for things like getting, setting and copying tensors
     NSMutableArray * cmd_bufs_ext;
 
+    // Profiling retains only a bounded rolling window of decode command buffers.
+    struct ggml_metal_profile_command_buffer profile_cmd_bufs[GGML_METAL_MAX_PROFILE_COMMAND_BUFFERS];
+    size_t n_profile_cmd_bufs;
+    uint64_t profile_last_gpu_cycle;
+    uint64_t profile_next_gpu_sequence;
+    uint64_t profile_last_gpu_sequence;
+    double profile_last_gpu_end_time;
+
     // the last command buffer queued into the Metal queue with operations relevant to the current Metal backend
     id<MTLCommandBuffer> cmd_buf_last;
 
@@ -87,6 +130,147 @@ struct ggml_metal {
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
 };
+
+static void ggml_metal_profile_harvest_completed(ggml_metal_t ctx);
+static void ggml_metal_profile_set_group_metrics(enum ggml_metal_profile_group group,
+        ggml_expert_io_metrics * delta, bool valid_timestamp);
+
+static void ggml_metal_profile_release_all(ggml_metal_t ctx) {
+    for (size_t i = 0; i < ctx->n_profile_cmd_bufs; ++i) {
+        struct ggml_metal_profile_command_buffer * entry = &ctx->profile_cmd_bufs[i];
+        if ([entry->obj status] == MTLCommandBufferStatusError) {
+            ggml_expert_io_metrics delta = {0};
+            delta.metal_gpu_command_error = 1;
+            ggml_expert_io_profile_record_for_cycle(entry->cycle, entry->layer, &delta);
+        }
+        [entry->obj release];
+        ctx->profile_cmd_bufs[i].obj = nil;
+    }
+    ctx->n_profile_cmd_bufs = 0;
+    ctx->profile_last_gpu_cycle = 0;
+    ctx->profile_last_gpu_sequence = 0;
+    ctx->profile_last_gpu_end_time = 0.0;
+}
+
+static void ggml_metal_profile_set_group_metrics(enum ggml_metal_profile_group group,
+        ggml_expert_io_metrics * delta, bool valid_timestamp) {
+    if (!delta) return;
+    switch (group) {
+#define GGML_METAL_PROFILE_GROUP_CASE(group_name, category) \
+        case GGML_METAL_PROFILE_GROUP_##group_name: \
+            if (valid_timestamp) { \
+                delta->metal_op_##category##_count = 1; \
+                delta->metal_op_##category##_us = delta->metal_gpu_segment_us; \
+            } else { \
+                delta->metal_op_##category##_lost = 1; \
+            } \
+            break;
+        GGML_METAL_PROFILE_GROUP_CASE(ROUTER, router)
+        GGML_METAL_PROFILE_GROUP_CASE(RESIDENT, resident)
+        GGML_METAL_PROFILE_GROUP_CASE(MISSING, missing)
+        GGML_METAL_PROFILE_GROUP_CASE(AGGREGATE, aggregate)
+        GGML_METAL_PROFILE_GROUP_CASE(ATTENTION, attention)
+        GGML_METAL_PROFILE_GROUP_CASE(SHARED, shared)
+        GGML_METAL_PROFILE_GROUP_CASE(OUTPUT, output)
+        GGML_METAL_PROFILE_GROUP_CASE(OTHER, other)
+        GGML_METAL_PROFILE_GROUP_CASE(FULL, full)
+        GGML_METAL_PROFILE_GROUP_CASE(LINEAR, linear)
+        GGML_METAL_PROFILE_GROUP_CASE(QKV, qkv)
+        GGML_METAL_PROFILE_GROUP_CASE(STATE, state)
+        GGML_METAL_PROFILE_GROUP_CASE(CONV, conv)
+        GGML_METAL_PROFILE_GROUP_CASE(HC, hc)
+        GGML_METAL_PROFILE_GROUP_CASE(NORM, norm)
+        GGML_METAL_PROFILE_GROUP_CASE(PROJECTION, projection)
+        GGML_METAL_PROFILE_GROUP_CASE(GATE, gate)
+        GGML_METAL_PROFILE_GROUP_CASE(VOCAB, vocab)
+#undef GGML_METAL_PROFILE_GROUP_CASE
+        case GGML_METAL_PROFILE_GROUP_NONE:
+            break;
+    }
+}
+
+static void ggml_metal_profile_track_command_buffer_group(ggml_metal_t ctx,
+        id<MTLCommandBuffer> cmd_buf, uint64_t cycle, int32_t layer,
+        enum ggml_metal_profile_group group) {
+    if (cycle == 0) return;
+
+    uint64_t sequence = ++ctx->profile_next_gpu_sequence;
+    if (sequence == 0) sequence = ++ctx->profile_next_gpu_sequence;
+    ggml_expert_io_metrics delta = {0};
+    delta.metal_gpu_segment_submitted = 1;
+    if (ctx->n_profile_cmd_bufs >= GGML_METAL_MAX_PROFILE_COMMAND_BUFFERS) {
+        delta.metal_gpu_profile_overflow = 1;
+        ggml_expert_io_profile_record_for_cycle(cycle, layer, &delta);
+        return;
+    }
+
+    ggml_expert_io_profile_record_for_cycle(cycle, layer, &delta);
+    ctx->profile_cmd_bufs[ctx->n_profile_cmd_bufs++] = (struct ggml_metal_profile_command_buffer) {
+        .obj = [cmd_buf retain],
+        .cycle = cycle,
+        .sequence = sequence,
+        .layer = layer,
+        .group = group,
+    };
+}
+
+static void ggml_metal_profile_track_command_buffer(ggml_metal_t ctx,
+        id<MTLCommandBuffer> cmd_buf, uint64_t cycle, int32_t layer) {
+    ggml_metal_profile_track_command_buffer_group(ctx, cmd_buf, cycle, layer,
+            GGML_METAL_PROFILE_GROUP_NONE);
+}
+
+static void ggml_metal_profile_harvest_completed(ggml_metal_t ctx) {
+    size_t consumed = 0;
+    while (consumed < ctx->n_profile_cmd_bufs) {
+        struct ggml_metal_profile_command_buffer * entry = &ctx->profile_cmd_bufs[consumed];
+        id<MTLCommandBuffer> cmd_buf = entry->obj;
+        const MTLCommandBufferStatus status = [cmd_buf status];
+        if (status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError) {
+            break;
+        }
+
+        if (status == MTLCommandBufferStatusCompleted) {
+            // Metal GPU timestamps are valid only after command-buffer completion.
+            const double start = [cmd_buf GPUStartTime];
+            const double end = [cmd_buf GPUEndTime];
+            ggml_expert_io_metrics delta = {0};
+            if (isfinite(start) && isfinite(end) && start > 0.0 && end >= start && end > 0.0) {
+                delta.metal_gpu_segment_count = 1;
+                delta.metal_gpu_segment_us = (uint64_t) ((end - start) * 1000000.0 + 0.5);
+                ggml_metal_profile_set_group_metrics(entry->group, &delta, true);
+                if (ctx->profile_last_gpu_cycle == entry->cycle &&
+                        entry->sequence == ctx->profile_last_gpu_sequence + 1 &&
+                        start >= ctx->profile_last_gpu_end_time) {
+                    delta.metal_gpu_gap_count = 1;
+                    delta.metal_gpu_gap_us = (uint64_t) ((start - ctx->profile_last_gpu_end_time) * 1000000.0 + 0.5);
+                }
+                ctx->profile_last_gpu_cycle = entry->cycle;
+                ctx->profile_last_gpu_sequence = entry->sequence;
+                ctx->profile_last_gpu_end_time = end;
+            } else {
+                delta.metal_gpu_timestamp_invalid = 1;
+                ggml_metal_profile_set_group_metrics(entry->group, &delta, false);
+            }
+            ggml_expert_io_profile_record_for_cycle(entry->cycle, entry->layer, &delta);
+        } else if (status == MTLCommandBufferStatusError) {
+            ggml_expert_io_metrics delta = {0};
+            delta.metal_gpu_command_error = 1;
+            ggml_expert_io_profile_record_for_cycle(entry->cycle, entry->layer, &delta);
+        }
+
+        [cmd_buf release];
+        entry->obj = nil;
+        ++consumed;
+    }
+
+    if (consumed > 0) {
+        const size_t remaining = ctx->n_profile_cmd_bufs - consumed;
+        memmove(ctx->profile_cmd_bufs, ctx->profile_cmd_bufs + consumed,
+                remaining * sizeof(ctx->profile_cmd_bufs[0]));
+        ctx->n_profile_cmd_bufs = remaining;
+    }
+}
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     GGML_LOG_INFO("%s: allocating\n", __func__);
@@ -208,6 +392,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
         }
     }
 
+    ggml_metal_profile_release_all(ctx);
+
     [ctx->cmd_bufs_ext removeAllObjects];
     [ctx->cmd_bufs_ext release];
     [ctx->router release];
@@ -269,6 +455,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                     GGML_LOG_ERROR("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
                 }
                 ctx->has_error = true;
+                ggml_metal_profile_release_all(ctx);
                 return;
             }
         }
@@ -293,6 +480,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                 [ctx->cmd_bufs_ext removeAllObjects];
 
                 ctx->has_error = true;
+                ggml_metal_profile_release_all(ctx);
                 return;
             }
 
@@ -301,6 +489,10 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
 
         [ctx->cmd_bufs_ext removeAllObjects];
     }
+
+    // synchronize already waited for cmd_buf_last and verified the submitted buffers.
+    // Read timestamps now without introducing another wait.
+    ggml_metal_profile_harvest_completed(ctx);
 }
 
 static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t) {
@@ -469,6 +661,32 @@ static int next_missing(struct ggml_cgraph * gf, int from, int end) {
     return end;
 }
 
+static int32_t decode_layer_id(struct ggml_cgraph * gf, int first, int end) {
+    for (int i = first; i < end; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        if (t->op != GGML_OP_MUL_MAT_ID || !t->src[0]) continue;
+
+        const char * block = strstr(t->src[0]->name, "blk.");
+        if (!block) continue;
+
+        char * endptr = NULL;
+        const long layer = strtol(block + 4, &endptr, 10);
+        if (endptr == block + 4 || *endptr != '.' || layer < 0 || layer >= GGML_EXPERT_IO_MAX_LAYERS) {
+            continue;
+        }
+
+        return (int32_t) layer;
+    }
+
+    return -1;
+}
+
+static void profile_decode_layer(uint64_t cycle, int32_t layer, const ggml_expert_io_metrics * delta) {
+    if (cycle != 0) {
+        ggml_expert_io_profile_record_for_cycle(cycle, layer, delta);
+    }
+}
+
 static void encode_ops(ggml_metal_t ctx, struct ggml_cgraph * gf, int first, int end,
                        id<MTLCommandBuffer> cmd, size_t offset) {
     ggml_metal_op_t ops = ggml_metal_op_init(ctx->dev, cmd, gf, first, end, ctx->use_fusion,
@@ -498,10 +716,361 @@ static id<MTLCommandBuffer> encode_range(ggml_metal_t ctx, struct ggml_cgraph * 
     return cmd;
 }
 
+struct ggml_metal_node_range {
+    int first;
+    int end;
+    bool found;
+    enum ggml_metal_profile_group group;
+};
+
+static struct ggml_metal_node_range find_phase_range(struct ggml_cgraph * gf, int first, int end, int phase) {
+    struct ggml_metal_node_range range = { .first = end, .end = end, .found = false };
+    for (int i = first; i < end; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        if (t->op != GGML_OP_MUL_MAT_ID || t->op_params[GGML_MOE_PHASE_PARAM] != phase) continue;
+        if (!range.found) range.first = i;
+        range.end = i + 1;
+        range.found = true;
+    }
+    return range;
+}
+
+static int find_named_layer_node(struct ggml_cgraph * gf, int first, int end,
+        const char * name, int32_t layer) {
+    char expected[GGML_MAX_NAME];
+    snprintf(expected, sizeof(expected), "%s-%d", name, layer);
+    for (int i = first; i < end; ++i) {
+        if (strcmp(gf->nodes[i]->name, expected) == 0) return i;
+    }
+    return -1;
+}
+
+static int find_named_layer_node_after(struct ggml_cgraph * gf, int first, int end,
+        const char * name, int32_t layer, int after) {
+    return find_named_layer_node(gf, MAX(first, after), end, name, layer);
+}
+
+static int find_named_node(struct ggml_cgraph * gf, int first, int end, const char * name) {
+    for (int i = first; i < end; ++i) {
+        if (strcmp(gf->nodes[i]->name, name) == 0) return i;
+    }
+    return -1;
+}
+
+#define GGML_METAL_MAX_EXTRA_PROFILE_RANGES 24
+
+static void add_profile_range(struct ggml_metal_node_range * ranges, size_t * count,
+        int first, int end, enum ggml_metal_profile_group group) {
+    if (!ranges || !count || first < 0 || first >= end ||
+            *count >= GGML_METAL_MAX_EXTRA_PROFILE_RANGES) return;
+    ranges[(*count)++] = (struct ggml_metal_node_range) {
+        .first = first,
+        .end = end,
+        .found = true,
+        .group = group,
+    };
+}
+
+static bool profile_node_references(const struct ggml_tensor * t, const char * name) {
+    if (!t || !name) return false;
+    if (strstr(t->name, name)) return true;
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (t->src[s] && strstr(t->src[s]->name, name)) return true;
+    }
+    return false;
+}
+
+static int find_profile_weight_node(struct ggml_cgraph * gf, int first, int end,
+        int32_t layer, const char * weight) {
+    char expected[GGML_MAX_NAME];
+    snprintf(expected, sizeof(expected), "blk.%d.%s", layer, weight);
+    for (int i = first; i < end; ++i) {
+        if (gf->nodes[i]->op == GGML_OP_MUL_MAT && profile_node_references(gf->nodes[i], expected)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void add_qwen4_profile_ranges(struct ggml_cgraph * gf, int first, int end,
+        int32_t layer, struct ggml_metal_node_range * ranges, size_t * count) {
+    if (layer < 0 || first >= end) return;
+
+    const int next_layer = layer + 1;
+    if (next_layer < GGML_EXPERT_IO_MAX_LAYERS) {
+        // The old layer's named output is the single HC combine op. Keep PLE
+        // nodes and other unmarked work in the existing attention remainder.
+        const int l_last = find_named_layer_node(gf, first, end, "l_last", layer);
+        add_profile_range(ranges, count, l_last, l_last + 1, GGML_METAL_PROFILE_GROUP_HC);
+
+        // Name exact HC mixer outputs; the preceding RMSNorm/weight-scale pair
+        // is included only when it is the adjacent, marked HC input path.
+        int hc_norm = find_named_layer_node(gf, first, end, "hc_norm", next_layer);
+        const int hc_combine = find_named_layer_node(gf, first, end, "hc_combine", next_layer);
+        if (hc_norm >= 0 && (hc_combine < 0 || hc_norm < hc_combine)) {
+            const int hc_mixed = find_named_layer_node_after(gf, first, end,
+                    "hc_mixed", next_layer, hc_norm + 1);
+            int hc_start = hc_norm;
+            if (hc_norm >= first + 2 && gf->nodes[hc_norm - 2]->op == GGML_OP_RMS_NORM &&
+                    gf->nodes[hc_norm - 1]->op == GGML_OP_MUL &&
+                    profile_node_references(gf->nodes[hc_norm - 1], "hc_attn_norm.weight")) {
+                hc_start = hc_norm - 2;
+            }
+            if (hc_mixed >= 0) {
+                add_profile_range(ranges, count, hc_start, hc_mixed + 1, GGML_METAL_PROFILE_GROUP_HC);
+            }
+        }
+        if (hc_combine >= 0) {
+            const int hc_mixed = find_named_layer_node_after(gf, first, end,
+                    "hc_mixed", next_layer, hc_combine + 1);
+            if (hc_mixed >= 0) {
+                add_profile_range(ranges, count, hc_combine, hc_mixed + 1, GGML_METAL_PROFILE_GROUP_HC);
+            }
+        }
+
+        const int qkv_start = find_profile_weight_node(gf, first, end, next_layer,
+                "attn_qkv_gate.weight");
+        const int qkv_output = find_named_layer_node(gf, first, end,
+                "linear_attn_qkv_mixed", next_layer);
+        const int linear_output = find_named_layer_node(gf, first, end,
+                "linear_attn_out", next_layer);
+        struct ggml_metal_node_range linear = { .found = false };
+        if (qkv_start >= 0 && linear_output >= qkv_start) {
+            linear = (struct ggml_metal_node_range) {
+                .first = qkv_start,
+                .end = linear_output + 1,
+                .found = true,
+                .group = GGML_METAL_PROFILE_GROUP_LINEAR,
+            };
+        }
+        if (qkv_start >= 0 && qkv_output >= qkv_start) {
+            add_profile_range(ranges, count, qkv_start, qkv_output + 1, GGML_METAL_PROFILE_GROUP_QKV);
+        }
+
+        char recurrent_cache[64];
+        snprintf(recurrent_cache, sizeof(recurrent_cache), "cache_r_l%d", next_layer);
+        if (qkv_start > first) {
+            for (int i = first; i < qkv_start; ++i) {
+                if (profile_node_references(gf->nodes[i], recurrent_cache)) {
+                    add_profile_range(ranges, count, i, qkv_start, GGML_METAL_PROFILE_GROUP_STATE);
+                    break;
+                }
+            }
+        }
+        if (qkv_output >= 0 && linear_output > qkv_output) {
+            for (int i = qkv_output + 1; i <= linear_output; ++i) {
+                if (gf->nodes[i]->op == GGML_OP_CPY &&
+                        profile_node_references(gf->nodes[i], recurrent_cache)) {
+                    add_profile_range(ranges, count, i, i + 1, GGML_METAL_PROFILE_GROUP_STATE);
+                }
+            }
+        }
+
+        const int conv = find_named_layer_node(gf, first, end, "conv_output_silu", next_layer);
+        add_profile_range(ranges, count, conv, conv + 1, GGML_METAL_PROFILE_GROUP_CONV);
+        const int step = find_named_layer_node(gf, first, end, "qwen4_step", next_layer);
+        add_profile_range(ranges, count, step, step + 1, GGML_METAL_PROFILE_GROUP_STATE);
+
+        if (linear.found) {
+            // Mark only distinct projections inside the linear block. The
+            // remaining nodes stay in the broad linear attention group.
+            const int beta_alpha = find_profile_weight_node(gf, linear.first, linear.end,
+                    next_layer, "ssm_beta_alpha.weight");
+            const int linear_projection = find_profile_weight_node(gf, linear.first,
+                    linear.end, next_layer, "ssm_out.weight");
+            add_profile_range(ranges, count, beta_alpha, beta_alpha + 1,
+                    GGML_METAL_PROFILE_GROUP_PROJECTION);
+            add_profile_range(ranges, count, linear_projection, linear_projection + 1,
+                    GGML_METAL_PROFILE_GROUP_PROJECTION);
+
+            for (int i = linear.first; i < linear.end; ++i) {
+                const struct ggml_tensor * t = gf->nodes[i];
+                if (t->op == GGML_OP_RMS_NORM && i + 1 < linear.end &&
+                        gf->nodes[i + 1]->op == GGML_OP_MUL && gf->nodes[i + 1]->src[0] == t &&
+                        profile_node_references(gf->nodes[i + 1], "ssm_norm.weight")) {
+                    add_profile_range(ranges, count, i, i + 2, GGML_METAL_PROFILE_GROUP_NORM);
+                }
+                if ((strcmp(t->name, "q_conv_predelta") == 0 || strcmp(t->name, "k_conv_predelta") == 0 ||
+                        strstr(t->name, "q_conv_predelta-") || strstr(t->name, "k_conv_predelta-")) &&
+                        t->op == GGML_OP_L2_NORM) {
+                    add_profile_range(ranges, count, i, i + 1, GGML_METAL_PROFILE_GROUP_NORM);
+                }
+            }
+        }
+
+        const int full_start = find_named_layer_node(gf, first, end, "Qcur_full", next_layer);
+        const int full_end = find_named_layer_node(gf, first, end, "attn_output", next_layer);
+        if (full_start >= 0 && full_end >= full_start) {
+            struct ggml_metal_node_range full = {
+                .first = full_start,
+                .end = full_end + 1,
+                .found = true,
+                .group = GGML_METAL_PROFILE_GROUP_FULL,
+            };
+            const int v_projection = find_named_layer_node(gf, first, end, "Vcur", next_layer);
+            const int k_projection = find_named_layer_node(gf, first, end, "Kcur", next_layer);
+            if (gf->nodes[full_start]->op == GGML_OP_MUL_MAT &&
+                    v_projection > full_start && k_projection > v_projection &&
+                    gf->nodes[v_projection]->op == GGML_OP_MUL_MAT &&
+                    gf->nodes[k_projection]->op == GGML_OP_MUL_MAT) {
+                add_profile_range(ranges, count, full_start, k_projection + 1,
+                        GGML_METAL_PROFILE_GROUP_QKV);
+            }
+            if (gf->nodes[full_end]->op == GGML_OP_MUL_MAT) {
+                add_profile_range(ranges, count, full_end, full_end + 1,
+                        GGML_METAL_PROFILE_GROUP_PROJECTION);
+            }
+            for (int i = full.first; i < full.end; ++i) {
+                const struct ggml_tensor * t = gf->nodes[i];
+                if (t->op == GGML_OP_RMS_NORM && i + 1 < full.end &&
+                        gf->nodes[i + 1]->op == GGML_OP_MUL && gf->nodes[i + 1]->src[0] == t &&
+                        profile_node_references(gf->nodes[i + 1], "_norm.weight")) {
+                    add_profile_range(ranges, count, i, i + 2, GGML_METAL_PROFILE_GROUP_NORM);
+                }
+            }
+            add_profile_range(ranges, count, full.first, full.end, full.group);
+        }
+
+        // Only the next layer's named router-logit projection is tagged gate;
+        // softmax, top-k, and neighboring bookkeeping remain unresolved.
+        const int gate = find_named_layer_node(gf, first, end, "ffn_moe_logits", next_layer);
+        add_profile_range(ranges, count, gate, gate + 1, GGML_METAL_PROFILE_GROUP_GATE);
+
+        // Add the broad linear category last so recognized subspans win.
+        add_profile_range(ranges, count, linear.first, linear.end, linear.group);
+    }
+
+    const int result_norm = find_named_node(gf, first, end, "result_norm");
+    const int result_output = find_named_node(gf, first, end, "result_output");
+    if (result_norm >= 0) {
+        int head_start = result_norm;
+        for (int i = first; i < result_norm; ++i) {
+            if (gf->nodes[i]->op == GGML_OP_RMS_NORM) head_start = i;
+        }
+        add_profile_range(ranges, count, head_start, result_norm + 1, GGML_METAL_PROFILE_GROUP_HC);
+    }
+    add_profile_range(ranges, count, result_output, result_output + 1, GGML_METAL_PROFILE_GROUP_VOCAB);
+}
+
+static bool is_qwen4_shared_weight(const struct ggml_tensor * t, int32_t layer) {
+    char layer_prefix[32];
+    snprintf(layer_prefix, sizeof(layer_prefix), "blk.%d.", layer);
+    const char * name = strstr(t->name, layer_prefix);
+    if (!name) return false;
+    name += strlen(layer_prefix);
+    return strstr(name, "ffn_up_shexp") || strstr(name, "ffn_gate_shexp") ||
+           strstr(name, "ffn_down_shexp") || strstr(name, "ffn_gate_inp_shexp");
+}
+
+static struct ggml_metal_node_range find_shared_range(struct ggml_cgraph * gf,
+        int first, int end, int32_t layer) {
+    struct ggml_metal_node_range range = { .first = end, .end = end, .found = false };
+    if (layer < 0) return range;
+    const int gated = find_named_layer_node(gf, first, end, "ffn_shexp_gated", layer);
+    if (gated < 0) return range;
+    for (int i = first; i <= gated; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (t->src[s] && is_qwen4_shared_weight(t->src[s], layer)) {
+                range.first = i;
+                range.end = gated + 1;
+                range.found = true;
+                return range;
+            }
+        }
+    }
+    return range;
+}
+
+static enum ggml_metal_profile_group profile_group_for_node(int i,
+        struct ggml_metal_node_range shared,
+        struct ggml_metal_node_range resident,
+        struct ggml_metal_node_range missing,
+        struct ggml_metal_node_range aggregate,
+        const struct ggml_metal_node_range * extra_ranges, size_t n_extra_ranges,
+        struct ggml_metal_node_range tail) {
+    if (shared.found && i >= shared.first && i < shared.end) return GGML_METAL_PROFILE_GROUP_SHARED;
+    if (resident.found && i >= resident.first && i < resident.end) return GGML_METAL_PROFILE_GROUP_RESIDENT;
+    if (missing.found && i >= missing.first && i < missing.end) return GGML_METAL_PROFILE_GROUP_MISSING;
+    if (aggregate.found && i >= aggregate.first && i < aggregate.end) return GGML_METAL_PROFILE_GROUP_AGGREGATE;
+    for (size_t r = 0; r < n_extra_ranges; ++r) {
+        const struct ggml_metal_node_range range = extra_ranges[r];
+        if (range.found && i >= range.first && i < range.end) return range.group;
+    }
+    if (tail.found && i >= tail.first && i < tail.end) return tail.group;
+    return GGML_METAL_PROFILE_GROUP_OTHER;
+}
+
+static id<MTLCommandBuffer> encode_profile_segment(ggml_metal_t ctx,
+        struct ggml_cgraph * gf, int first, int end, size_t offset,
+        bool mapped_wait, void * ticket, uint64_t ticket_value, bool ahead) {
+    if (first >= end) return nil;
+    bool has_work = false;
+    for (int i = first; i < end; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        if (ggml_is_empty(t) || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+        if (t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW ||
+                t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_PERMUTE) continue;
+        has_work = true;
+        break;
+    }
+    // Avoid diagnostic command buffers for graph views and other no-op nodes.
+    if (!has_work) return nil;
+    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+    id<MTLCommandBuffer> cmd = [queue commandBufferWithUnretainedReferences];
+    if (mapped_wait) {
+        [cmd encodeWaitForEvent:ctx->mapped value:ctx->router_value];
+    }
+    if (ticket) les_io_encode_wait(ticket, ticket_value + ahead, cmd);
+    encode_ops(ctx, gf, first, end, cmd, offset);
+    return cmd;
+}
+
+static id<MTLCommandBuffer> submit_profile_segment(ggml_metal_t ctx,
+        id<MTLCommandBuffer> cmd, uint64_t cycle, int32_t layer,
+        enum ggml_metal_profile_group group) {
+    if (!cmd) return nil;
+    [cmd commit];
+    [ctx->cmd_bufs_ext addObject:[cmd retain]];
+    ggml_metal_profile_track_command_buffer_group(ctx, cmd, cycle, layer, group);
+    return cmd;
+}
+
+static id<MTLCommandBuffer> emit_profile_nodes(ggml_metal_t ctx,
+        struct ggml_cgraph * gf, int first, int end, size_t offset,
+        bool * mapped_wait_pending,
+        struct ggml_metal_node_range shared,
+        struct ggml_metal_node_range resident,
+        struct ggml_metal_node_range missing,
+        struct ggml_metal_node_range aggregate,
+        struct ggml_metal_node_range tail,
+        const struct ggml_metal_node_range * extra_ranges, size_t n_extra_ranges,
+        uint64_t cycle, int32_t layer) {
+    id<MTLCommandBuffer> last = nil;
+    int i = first;
+    while (i < end) {
+        const enum ggml_metal_profile_group group = profile_group_for_node(i, shared,
+                resident, missing, aggregate, extra_ranges, n_extra_ranges, tail);
+        int next = i + 1;
+        while (next < end && profile_group_for_node(next, shared, resident, missing,
+                aggregate, extra_ranges, n_extra_ranges, tail) == group) ++next;
+        id<MTLCommandBuffer> cmd = encode_profile_segment(ctx, gf, i, next, offset,
+                *mapped_wait_pending, NULL, 0, false);
+        if (cmd) {
+            *mapped_wait_pending = false;
+            last = submit_profile_segment(ctx, cmd, cycle, layer, group);
+        }
+        i = next;
+    }
+    return last;
+}
+
 // Prepare the shared and resident work while the previous router runs.
 // Only the small ID mapping needs the router result on the CPU.
 static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf, int map) {
     @autoreleasepool {
+        // Harvest only buffers that have already completed; this never waits.
+        ggml_metal_profile_harvest_completed(ctx);
         ctx->decode_rows = gf->nodes[map]->ne[1];
         if (!ctx->router) {
             id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
@@ -516,7 +1085,18 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
         struct ggml_metal_pipeline_with_params pub = ggml_metal_library_get_pipeline(ctx->lib, name);
         if (!pub.pipeline) pub = ggml_metal_library_compile_pipeline(ctx->lib, name, name, NULL);
         if (!pub.pipeline) return GGML_STATUS_FAILED;
-        id<MTLCommandBuffer> prev = encode_range(ctx, gf, 0, map, false);
+        const char * op_profile_env = getenv("LLAMA_MOE_METAL_OP_PROFILE");
+        const bool op_profile_requested = op_profile_env && strcmp(op_profile_env, "1") == 0;
+        const uint64_t head_cycle = ggml_expert_io_profile_current_cycle();
+        const bool use_op_profile = op_profile_requested && head_cycle != 0;
+        id<MTLCommandBuffer> prev = use_op_profile ?
+            encode_profile_segment(ctx, gf, 0, map, QWEN4_ROUTER_BYTES, false, NULL, 0, false) :
+            encode_range(ctx, gf, 0, map, false);
+        if (use_op_profile && prev) {
+            prev = submit_profile_segment(ctx, prev, head_cycle, -1, GGML_METAL_PROFILE_GROUP_OTHER);
+        }
+        uint64_t pending_cycle = 0;
+        int32_t pending_layer = -1;
         while (map < gf->n_nodes) {
             struct ggml_tensor * t = gf->nodes[map];
             struct ggml_tensor * src = t->src[0];
@@ -526,6 +1106,12 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
             GGML_ASSERT(count <= QWEN4_ROUTER_WORDS && ggml_nbytes(t) <= QWEN4_ROUTER_BYTES);
             const int end = next_decode_map(gf, map + 1);
             const int split = next_missing(gf, map + 1, end);
+            const uint64_t profile_cycle = ggml_expert_io_profile_current_cycle();
+            const bool profile_active = profile_cycle != 0;
+            const bool op_profile_active = use_op_profile;
+            const int32_t profile_layer = (profile_active || op_profile_active) ? decode_layer_id(gf, map + 1, end) : -1;
+            // These are host-side encode and router-map elapsed proxies; do not wait for GPU timestamps.
+            ggml_expert_io_metrics profile_delta = {0};
             const int32_t * table = NULL;
             if (t->op_params[8] == GGML_QWEN4_HITS && split < end) {
                 memcpy(&table, t->op_params + 9, sizeof(table));
@@ -534,7 +1120,12 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
             // so the host never reads the router's temporary graph buffers.
             uint32_t args[2] = { n, (uint32_t)(++ctx->router_value << 8) };
             struct ggml_metal_buffer_id mailbox = {ctx->router, 0};
-            ggml_metal_encoder_t enc = ggml_metal_encoder_init(prev, false);
+            id<MTLCommandBuffer> route_cmd = prev;
+            if (op_profile_active) {
+                id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+                route_cmd = [queue commandBufferWithUnretainedReferences];
+            }
+            ggml_metal_encoder_t enc = ggml_metal_encoder_init(route_cmd, false);
             ggml_metal_encoder_set_pipeline(enc, pub);
             ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(src), 0);
             ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pred ? pred : src), 1);
@@ -547,15 +1138,86 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
             ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, count, 1, 1);
             ggml_metal_encoder_end_encoding(enc);
             ggml_metal_encoder_free(enc);
-            if (table) {
-                encode_ops(ctx, gf, map + 1, split, prev, 2*QWEN4_ROUTER_BYTES);
+            if (op_profile_active) {
+                route_cmd = submit_profile_segment(ctx, route_cmd, profile_cycle, profile_layer,
+                        GGML_METAL_PROFILE_GROUP_ROUTER);
+            } else {
+                // The incoming buffer is the preceding layer's late segment. It is
+                // combined with this layer's router and, when table-backed, resident work.
+                if (pending_cycle != 0) {
+                    if (pending_cycle == profile_cycle) {
+                        ggml_metal_profile_track_command_buffer(ctx, prev, pending_cycle, pending_layer);
+                    }
+                } else if (profile_cycle != 0) {
+                    // This head buffer also contains the graph prefix, so retain its
+                    // timing in cycle totals without attributing it to a layer.
+                    ggml_metal_profile_track_command_buffer(ctx, prev, profile_cycle, -1);
+                }
             }
-            [prev commit];
-            [ctx->cmd_bufs_ext addObject:[prev retain]];
-            id<MTLCommandBuffer> ready = prev;
-            if (!table) {
+            if (table && !op_profile_active) {
+                const int64_t encode_start = profile_active ? ggml_time_us() : 0;
+                encode_ops(ctx, gf, map + 1, split, prev, 2*QWEN4_ROUTER_BYTES);
+                if (profile_active) profile_delta.resident_encode_us += (uint64_t) (ggml_time_us() - encode_start);
+            }
+            if (!op_profile_active) {
+                [prev commit];
+                [ctx->cmd_bufs_ext addObject:[prev retain]];
+            }
+            id<MTLCommandBuffer> ready = op_profile_active ? route_cmd : prev;
+            struct ggml_metal_node_range resident_range = { .first = end, .end = end, .found = false };
+            struct ggml_metal_node_range missing_range = { .first = end, .end = end, .found = false };
+            struct ggml_metal_node_range shared_range = { .first = end, .end = end, .found = false };
+            struct ggml_metal_node_range aggregate_range = { .first = end, .end = end, .found = false };
+            struct ggml_metal_node_range tail_range = { .first = end, .end = end, .found = false };
+            struct ggml_metal_node_range extra_ranges[GGML_METAL_MAX_EXTRA_PROFILE_RANGES] = {0};
+            size_t n_extra_ranges = 0;
+            if (op_profile_active) {
+                resident_range = find_phase_range(gf, map + 1, end, GGML_MOE_PHASE_RESIDENT);
+                missing_range = find_phase_range(gf, map + 1, end, GGML_MOE_PHASE_MISSING);
+                shared_range = find_shared_range(gf, map + 1, end, profile_layer);
+                if (shared_range.found && resident_range.found &&
+                        shared_range.first < resident_range.end && resident_range.first < shared_range.end) {
+                    shared_range.found = false;
+                }
+                const int aggregate_start = missing_range.found ? missing_range.end :
+                    (resident_range.found ? resident_range.end : map + 1);
+                const int ffn_out = find_named_layer_node(gf, map + 1, end, "ffn_out", profile_layer);
+                const int aggregate_root = ffn_out >= 0 ? ffn_out :
+                    find_named_layer_node(gf, map + 1, end, "ffn_moe_out", profile_layer);
+                aggregate_range = (struct ggml_metal_node_range) {
+                    .first = aggregate_start,
+                    .end = aggregate_root >= aggregate_start ? aggregate_root + 1 : aggregate_start,
+                    .found = aggregate_root >= aggregate_start,
+                };
+                const int aggregate_end = aggregate_range.end;
+                const int output_root = end == gf->n_nodes ? find_named_node(gf, map + 1, end, "result_output") : -1;
+                tail_range = (struct ggml_metal_node_range) {
+                    .first = aggregate_end,
+                    .end = end < gf->n_nodes ? end : (output_root >= aggregate_end ? output_root + 1 : aggregate_end),
+                    .found = aggregate_range.found && aggregate_end < end && (end < gf->n_nodes || output_root >= aggregate_end),
+                    .group = end < gf->n_nodes ? GGML_METAL_PROFILE_GROUP_ATTENTION : GGML_METAL_PROFILE_GROUP_OUTPUT,
+                };
+                if (tail_range.found) {
+                    add_qwen4_profile_ranges(gf, tail_range.first, tail_range.end,
+                            profile_layer, extra_ranges, &n_extra_ranges);
+                }
+            }
+            bool mapped_wait_pending = !table;
+            if (op_profile_active) {
+                const int64_t encode_start = profile_active ? ggml_time_us() : 0;
+                ready = emit_profile_nodes(ctx, gf, map + 1, split,
+                        table ? 2*QWEN4_ROUTER_BYTES : QWEN4_ROUTER_BYTES,
+                        &mapped_wait_pending, shared_range, resident_range, missing_range,
+                        aggregate_range, tail_range, extra_ranges, n_extra_ranges,
+                        profile_cycle, profile_layer);
+                if (!ready) ready = route_cmd;
+                if (profile_active) profile_delta.resident_encode_us += (uint64_t) (ggml_time_us() - encode_start);
+            } else if (!table) {
+                const int64_t encode_start = profile_active ? ggml_time_us() : 0;
                 ready = encode_range(ctx, gf, map + 1, split, false);
+                if (profile_active) profile_delta.resident_encode_us += (uint64_t) (ggml_time_us() - encode_start);
                 [ready commit];
+                ggml_metal_profile_track_command_buffer(ctx, ready, profile_cycle, profile_layer);
                 [ctx->cmd_bufs_ext addObject:[ready retain]];
             }
             uint64_t epoch = 0;
@@ -563,7 +1225,20 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
             void * ticket = les_io_lookup(data, &epoch);
             // A demand read advances its layer's event once. On an all-hit
             // layer we signal that same value ourselves after mapping the IDs.
-            id<MTLCommandBuffer> late = ticket ? encode_range(ctx, gf, split, end, true) : nil;
+            const int64_t missing_encode_start = profile_active && ticket ? ggml_time_us() : 0;
+            id<MTLCommandBuffer> late = nil;
+            if (op_profile_active) {
+                if (ticket && missing_range.found) {
+                    late = encode_profile_segment(ctx, gf, missing_range.first, missing_range.end,
+                            QWEN4_ROUTER_BYTES, mapped_wait_pending, ticket, epoch, true);
+                    if (late) mapped_wait_pending = false;
+                }
+            } else if (ticket) {
+                late = encode_range(ctx, gf, split, end, true);
+            }
+            if (profile_active && ticket) {
+                profile_delta.missing_encode_us += (uint64_t) (ggml_time_us() - missing_encode_start);
+            }
             const int64_t start = ggml_time_us();
             int32_t ids[QWEN4_ROUTER_WORDS];
             uint32_t * words = ctx->router.contents;
@@ -581,21 +1256,28 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
                     continue;
                 }
                 if (ggml_time_us() - start > 3000) {
-                    [prev waitUntilCompleted];
-                    if (prev.status != MTLCommandBufferStatusCompleted ||
+                    [route_cmd waitUntilCompleted];
+                    if (route_cmd.status != MTLCommandBufferStatusCompleted ||
                             (__atomic_load_n(words + j, __ATOMIC_ACQUIRE) & ~255u) != args[1]) {
-                        GGML_LOG_ERROR("%s: failed to read router IDs, Metal status %d\n", __func__, (int) prev.status);
+                        GGML_LOG_ERROR("%s: failed to read router IDs, Metal status %d\n", __func__, (int) route_cmd.status);
                         memset(slots.data, 0, ggml_nbytes(t));
                         ctx->mapped.signaledValue = ctx->router_value;
                         ctx->cmd_buf_last = ready;
                         ctx->has_error = true;
+                        if (profile_active) profile_decode_layer(profile_cycle, profile_layer, &profile_delta);
                         return GGML_STATUS_FAILED;
                     }
                 }
             }
+            if (profile_active) {
+                // CPU elapsed in the existing router ID polling loop, including
+                // the fallback GPU wait and host visibility checks.
+                profile_delta.router_wait_us += (uint64_t) (ggml_time_us() - start);
+            }
             struct ggml_tensor input = *src;
             input.buffer = NULL;
             input.data = ids;
+            const int64_t mapping_start = profile_active ? ggml_time_us() : 0;
             if (t->op == GGML_OP_MAP_CUSTOM1) {
                 struct ggml_map_custom1_op_params p;
                 memcpy(&p, t->op_params, sizeof(p));
@@ -608,17 +1290,60 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
                 prediction.data = ids + n;
                 p.fun(&slots, &input, &prediction, 0, 1, p.userdata);
             }
+            if (profile_active) {
+                profile_delta.slot_mapping_us += (uint64_t) (ggml_time_us() - mapping_start);
+                profile_delta.slot_mapping_calls++;
+            }
             if (!table) ctx->mapped.signaledValue = ctx->router_value;
             if (ticket) {
                 uint64_t next;
                 les_io_lookup(data, &next);
                 if (epoch == next) les_io_signal(ticket, les_io_begin(ticket));
             }
-            prev = late ? late : encode_range(ctx, gf, split, end, false);
+            if (op_profile_active) {
+                id<MTLCommandBuffer> last = ready;
+                if (missing_range.found) {
+                    if (!late) {
+                        uint64_t late_epoch = 0;
+                        void * late_ticket = les_io_lookup(data, &late_epoch);
+                        late = encode_profile_segment(ctx, gf, missing_range.first, missing_range.end,
+                                QWEN4_ROUTER_BYTES, mapped_wait_pending, late_ticket, late_epoch, false);
+                        if (late) mapped_wait_pending = false;
+                    }
+                    if (late) {
+                        last = submit_profile_segment(ctx, late, profile_cycle, profile_layer,
+                                GGML_METAL_PROFILE_GROUP_MISSING);
+                    }
+                    const int64_t encode_start = profile_active ? ggml_time_us() : 0;
+                    id<MTLCommandBuffer> tail = emit_profile_nodes(ctx, gf, missing_range.end, end,
+                            QWEN4_ROUTER_BYTES, &mapped_wait_pending, shared_range, resident_range,
+                            missing_range, aggregate_range, tail_range, extra_ranges,
+                            n_extra_ranges, profile_cycle, profile_layer);
+                    if (tail) last = tail;
+                    if (profile_active) profile_delta.missing_encode_us += (uint64_t) (ggml_time_us() - encode_start);
+                }
+                prev = last;
+            } else if (late) {
+                prev = late;
+            } else {
+                const int64_t encode_start = profile_active ? ggml_time_us() : 0;
+                prev = encode_range(ctx, gf, split, end, false);
+                if (profile_active) profile_delta.missing_encode_us += (uint64_t) (ggml_time_us() - encode_start);
+            }
+            if (profile_active) profile_decode_layer(profile_cycle, profile_layer, &profile_delta);
+            pending_cycle = profile_cycle;
+            pending_layer = profile_layer;
+            ggml_metal_profile_harvest_completed(ctx);
             map = end;
         }
-        [prev commit];
-        [ctx->cmd_bufs_ext addObject:[prev retain]];
+        // This buffer contains the final late range, with no following map to add.
+        if (!use_op_profile) {
+            if (pending_cycle != 0) {
+                ggml_metal_profile_track_command_buffer(ctx, prev, pending_cycle, pending_layer);
+            }
+            [prev commit];
+            [ctx->cmd_bufs_ext addObject:[prev retain]];
+        }
         ctx->cmd_buf_last = prev;
     }
     return GGML_STATUS_SUCCESS;
